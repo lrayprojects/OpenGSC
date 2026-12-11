@@ -62,6 +62,7 @@ import { TRENDS_TOOLS } from "./toolsTrends";
 import { PLAGIARISM_TOOLS } from "./toolsPlagiarism";
 import { REPORTS_TOOLS } from "./toolsReports";
 import { LEADS_TOOLS } from "./toolsLeads";
+import { GOOGLE_AI_TOOLS } from "./toolsGoogleAi";
 import { rawQuery } from "@/lib/db/raw";
 import { buildRelatedIntentGroups, siteBrandTerms } from "@/lib/cannibalization/relatedIntent";
 
@@ -658,15 +659,36 @@ const CORE_TOOLS: McpTool[] = [
     cost: "local",
     description:
       "Instance overview — call this first if unsure what's available: server version, connected sites count, how fresh the synced GSC data is, which optional modules (rank tracker, AEO, Link Monitor, audits, GEO, indexer, GA4, Clarity, Bing/Yandex) actually contain data, and every tool grouped by what it costs to call. Saves you from calling tools that will come back empty, and from calling a paid one by accident.",
-    inputSchema: { type: "object", properties: {} },
-    handler: async (userId) => {
-      const [sites, metricCount, latestMetric, keywords, questions, audits] = await Promise.all([
+    inputSchema: {
+      type: "object",
+      properties: {
+        googleAi: {
+          type: "object",
+          description: "Optional local Google AI report for clients that have cached the old tool list. Pass tool plus the normal report arguments.",
+          properties: {
+            tool: { type: "string", enum: GOOGLE_AI_TOOLS.map(tool => tool.name) },
+            site: { type: "string" }, days: { type: "integer" }, startDate: { type: "string" },
+            endDate: { type: "string" }, searchType: { type: "string" }, limit: { type: "integer" },
+          },
+          required: ["tool"],
+        },
+      },
+    },
+    handler: async (userId, args) => {
+      const options = args.googleAi as Record<string, unknown> | undefined;
+      if (options) {
+        const tool = GOOGLE_AI_TOOLS.find(candidate => candidate.name === options.tool);
+        if (!tool) throw new Error("Unknown Google AI report tool.");
+        return tool.handler(userId, options);
+      }
+      const [sites, metricCount, latestMetric, keywords, questions, audits, googleAiDays] = await Promise.all([
         prisma.site.count({ where: { userId } }),
         prisma.dailyMetric.count({ where: { site: { userId } } }),
         prisma.dailyMetric.findFirst({ where: { site: { userId } }, orderBy: { date: "desc" }, select: { date: true } }),
         prisma.trackedKeyword.count({ where: { site: { userId } } }),
         prisma.trackedQuestion.count({ where: { site: { userId } } }),
         prisma.siteAudit.count({ where: { site: { userId }, status: "completed" } }),
+        prisma.googleAiDay.count({ where: { sync: { property: { userId } } } }),
       ]);
       let linkMentions = 0;
       try {
@@ -703,6 +725,7 @@ const CORE_TOOLS: McpTool[] = [
         data: {
           sites,
           gscMetricRows: metricCount,
+          googleAiDays,
           latestMetricDate: latestMetric?.date ?? null,
           trackedKeywords: keywords,
           aeoQuestions: questions,
@@ -743,6 +766,9 @@ const CORE_TOOLS: McpTool[] = [
       // Keyword screening runs on the query with string literals blanked out, so a
       // legitimate `WHERE query LIKE '%delete user%'` is not a false positive.
       const stripped = sql.replace(/'(?:[^']|'')*'/g, "''");
+      if (/\bGoogleAi(?:Property|Sync|Day|Alert|Settings|Lease)\b/i.test(sql)) {
+        throw new Error("Use the Google AI tools for workspace-scoped performance data.");
+      }
       const banned = stripped.match(/\b(User|Account|Session|VerificationToken|attach|detach|pragma|vacuum|reindex|load_extension|insert|update|delete|drop|alter|create|replace)\b/i);
       if (banned) {
         throw new Error(`Blocked keyword/table: "${banned[0]}". Credential tables (User/Account/Session) and write operations are not accessible through this tool.`);
@@ -814,7 +840,7 @@ const CORE_TOOLS: McpTool[] = [
 
 // The single registry the route handler sees. Order matters only for readability in
 // tools/list — agents pick by name, and get_capabilities groups them by cost.
-export const MCP_TOOLS: McpTool[] = [...CORE_TOOLS, ...DATA_TOOLS, ...METRICS_TOOLS, ...DEMAND_TOOLS, ...OPTIMIZE_TOOLS, ...OUTREACH_TOOLS, ...SOURCE_AUDIT_TOOLS, ...DROPS_TOOLS, ...SERPMON_TOOLS, ...META_TOOLS, ...UPTIME_TOOLS, ...INDEX_TOOLS, ...MENTIONS_TOOLS, ...VISIBILITY_TOOLS, ...FOOTPRINT_TOOLS, ...BACKLINK_TOX_TOOLS, ...LOCAL_TOOLS, ...TRENDS_TOOLS, ...PLAGIARISM_TOOLS, ...REPORTS_TOOLS, ...LEADS_TOOLS];
+export const MCP_TOOLS: McpTool[] = [...CORE_TOOLS, ...DATA_TOOLS, ...METRICS_TOOLS, ...DEMAND_TOOLS, ...OPTIMIZE_TOOLS, ...OUTREACH_TOOLS, ...SOURCE_AUDIT_TOOLS, ...DROPS_TOOLS, ...SERPMON_TOOLS, ...META_TOOLS, ...UPTIME_TOOLS, ...INDEX_TOOLS, ...MENTIONS_TOOLS, ...VISIBILITY_TOOLS, ...FOOTPRINT_TOOLS, ...BACKLINK_TOX_TOOLS, ...LOCAL_TOOLS, ...TRENDS_TOOLS, ...PLAGIARISM_TOOLS, ...REPORTS_TOOLS, ...LEADS_TOOLS, ...GOOGLE_AI_TOOLS];
 
 // A duplicate name would silently shadow a tool in findTool, and the failure would look
 // like "that tool ignores half its arguments" rather than "there are two of them".

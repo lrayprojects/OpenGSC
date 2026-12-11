@@ -630,6 +630,7 @@ function useNavItems(): NavItem[] {
   return [
     { href: "/", label: t("menuDashboard"), key: "sites", exact: true, icon: <LayoutDashboard size={14} /> },
     { href: "/striking", label: t("menuStriking"), key: "striking", icon: <TrendingUp size={14} />, group: "analytics" as const },
+    { href: "/google-ai", label: "Google AI Performance", key: "google-ai", icon: <TrendingUp size={14} />, group: "analytics" as const },
     { href: "/cannibalization", label: t("menuCannibalization"), key: "cannibalization", icon: <Anchor size={14} />, group: "analytics" as const },
     { href: "/decay", label: t("menuDecay"), key: "decay", icon: <BarChart2 size={14} />, group: "analytics" as const },
     // Fourth portfolio-wide report, next to the three above: the per-site history stays in
