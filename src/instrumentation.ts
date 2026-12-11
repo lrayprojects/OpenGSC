@@ -3,6 +3,10 @@
 // rank tracker position checks).
 export async function register() {
   if (process.env.NEXT_RUNTIME === 'nodejs') {
+    if (process.env.OPENGSC_GOOGLE_AI_SCHEDULER === '1' || process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED !== '1') {
+      const { startGoogleAiScheduler } = await import('@/lib/googleAi/sync');
+      startGoogleAiScheduler();
+    }
     // On-demand installations must not poll providers or run scheduled work.
     // Manual routes and MCP tools remain available; remove the flag to restore schedules.
     if (process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED === "1") {

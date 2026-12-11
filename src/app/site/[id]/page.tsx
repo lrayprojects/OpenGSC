@@ -1,4 +1,5 @@
 "use client";
+import GoogleAiPerformance from "@/components/GoogleAiPerformance";
 
 import { Fragment, useState, useMemo, useRef, useEffect, useCallback } from "react";
 import ContentDecayMap from "@/components/ContentDecayMap";
@@ -5063,7 +5064,7 @@ export default function SitePage({
   }, [domain, shareToken]);
 
   // Use index so tab state doesn't break on language change
-  const TAB_KEYS = ["dashboard", "positions", "aeo", "ga4", "indexing", "backlinks", "annotations", "optimize", "health", "audit", "ux", "settings"] as const;
+  const TAB_KEYS = ["dashboard", "positions", "aeo", "google-ai", "ga4", "indexing", "backlinks", "annotations", "optimize", "health", "audit", "ux", "settings"] as const;
   type TabKey = typeof TAB_KEYS[number];
   const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   // Same window vocabulary as the dashboard, same stored value (gsc_period): the dashboard
@@ -5111,6 +5112,7 @@ export default function SitePage({
       { key: "dashboard" as const,   label: t("tabDashboard") },
       { key: "positions" as const,   label: t("tabPositions") },
       { key: "aeo" as const,         label: t("tabAeo") },
+      { key: "google-ai" as const,   label: "Google AI" },
       { key: "ga4" as const,         label: t("tabGA4") },
       { key: "indexing" as const,    label: t("tabIndexing") },
       { key: "backlinks" as const,   label: t("backlinksTab") },
@@ -5580,6 +5582,7 @@ export default function SitePage({
 
       {/* ── AI Visibility (AEO Tracker) tab ── */}
       {activeTab === "aeo" && <VisibilityHub siteDbId={siteDbId} domain={domain} readOnly={readOnly} />}
+      {activeTab === "google-ai" && !readOnly && <GoogleAiPerformance siteId={siteDbId} />}
 
       {/* ── GA4 tab ── */}
       {activeTab === "ga4" && (
