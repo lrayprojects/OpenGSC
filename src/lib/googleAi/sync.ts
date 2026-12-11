@@ -69,19 +69,18 @@ async function authorized<T>(clients: Client[], callback: (client: Client) => Pr
   throw failure;
 }
 
-async function syncType(property: Property, searchType: SearchType, clients: Client[], scheduleDate: string, cutoff: number, manual: boolean) {
+async function syncType(property: Property, searchType: SearchType, clients: Client[], scheduleDate: string, today: string, cutoff: number, manual: boolean) {
   const where = { propertyId_searchType: { propertyId: property.id, searchType } };
   const job = await prisma.googleAiSync.upsert({ where, update: {}, create: { propertyId: property.id, searchType } });
   if (!manual && job.retryAfter && job.retryAfter > new Date()) return;
   try {
-    const today = dateInZone("America/Los_Angeles");
-    const latest = job.refreshTarget === scheduleDate && job.latestDate
+    const latest = !manual && job.refreshTarget === scheduleDate && job.latestDate && job.latestDate >= addDays(today, -3)
       ? job.latestDate
       : await authorized(clients, async client =>
         await finalDate(client, property.property, searchType, today)
         ?? (searchType === "web" ? null : await finalDate(client, property.property, "web", today))
         ?? addDays(today, -3));
-    const newRefresh = job.refreshTarget !== scheduleDate || (manual && !job.refreshNext);
+    const newRefresh = job.refreshTarget !== scheduleDate || job.latestDate !== latest || (manual && !job.refreshNext);
     const refreshStart = addDays(latest, -6);
     let refreshNext = newRefresh ? latest : job.refreshNext;
     let historicalNext = job.historicalNext ?? addDays(refreshStart, -1);
@@ -114,7 +113,7 @@ async function syncType(property: Property, searchType: SearchType, clients: Cli
         return slices;
       });
       const aiSummary = snapshot.find(slice => slice.scope === "generativeAi" && slice.dimension === "total");
-      const hasAiData = !!aiSummary?.rows.length;
+      const hasAiData = aiSummary?.rows.some(row => row.impressions > 0 || row.clicks > 0) ?? false;
       const rowCount = snapshot.reduce((total, slice) => total + slice.rows.length, 0);
       const data = { snapshot: JSON.stringify(snapshot), hasAiData, rowCount };
       const next = addDays(day, -1);
@@ -170,6 +169,7 @@ export async function runGoogleAiSync(onlyUser?: string) {
       where: { OR: [{ accounts: { some: { provider: "google" } } }, { googleAiProperties: { some: {} } }] }, select: { id: true },
     });
     const target = scheduleDate(now);
+    const today = dateInZone("America/Los_Angeles", now);
     for (const user of users) {
       if (Date.now() >= cutoff) break;
       const settings = await prisma.googleAiSettings.findUnique({ where: { userId: user.id } });
@@ -206,7 +206,7 @@ export async function runGoogleAiSync(onlyUser?: string) {
           if (!onlyUser && previous?.refreshTarget === target && !previous.refreshNext &&
               previous.historicalNext && previous.historicalNext < FIRST_DATE) continue;
           const clients = discovered.credentials.get(property.property);
-          if (clients?.length) await syncType(property, searchType, clients, target, cutoff, !!onlyUser);
+          if (clients?.length) await syncType(property, searchType, clients, target, today, cutoff, !!onlyUser);
           else if (discovered.failed) {
             const code = discovered.errorCode;
             const status = [401, 403].includes(code) ? "Permission Denied" : "API Error";

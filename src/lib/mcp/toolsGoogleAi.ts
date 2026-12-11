@@ -36,6 +36,7 @@ export const GOOGLE_AI_TOOLS: McpTool[] = definitions.map(([name, description, v
       property: site.property, status: site.status, dataDate: site.dataDate,
       lastSuccessfulSync: site.lastSuccessfulSync, finalizedThrough: site.finalizedThrough, backfillNext: site.backfillNext,
       coveredDays: site.coveredDays, complete: site.complete, storedRows: site.recordCount,
+      oldestStoredDate: site.oldestStoredDate, latestStoredDate: site.latestStoredDate, storedDays: site.storedDays,
       limited: site.limited, errorCode: site.errorCode,
     }));
     const values = {
