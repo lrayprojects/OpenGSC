@@ -37,6 +37,7 @@ function summarize(days: Day[], dimension: Dimension, scope: Slice["scope"]) {
     limited ||= slice.limited;
     if (slice.aggregation) aggregations.add(slice.aggregation);
     for (const row of slice.rows) {
+      if (scope === "generativeAi" && row.impressions === 0 && row.clicks === 0) continue;
       const current = rows.get(row.key) ?? { impressions: 0, clicks: 0 };
       current.impressions += row.impressions;
       current.clicks += row.clicks;
@@ -119,9 +120,8 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
     : selectedProperty;
   const selected = selector ? primary ? [primary] : [] : properties.filter(property => !property.shadowedBy);
   const websiteProperties = selected.filter(property => !property.platform);
-  const end = opts.endDate ?? selected.map(property => property.syncs[0]?.latestDate ?? "").sort().at(-1) ??
-    addDays(dateInZone("America/Los_Angeles"), -3);
-  const endDate = end || addDays(dateInZone("America/Los_Angeles"), -3);
+  const availableDates = selected.flatMap(property => property.connected ? property.syncs[0]?.latestDate ?? [] : []).sort();
+  const endDate = opts.endDate ?? availableDates[0] ?? addDays(dateInZone("America/Los_Angeles"), -3);
   const start = opts.startDate ?? (opts.days ? addDays(endDate, 1 - opts.days) : FIRST_DATE);
   const startDate = start > endDate ? endDate : start;
   const length = daysBetween(startDate, endDate) + 1;
@@ -161,10 +161,14 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
     const status = !property.connected ? "Not Connected" : failure ? sync.status : aiTotal ? "Success with Data" :
       complete ? "Success with No Data" : "Pending Sync";
     const stats = metrics(aiTotal, overall.rows.get(""), matched(ai.aggregations, overall.aggregations));
+    const stored = sync ? await prisma.googleAiDay.aggregate({
+      where: { syncId: sync.id }, _sum: { rowCount: true }, _min: { date: true }, _max: { date: true }, _count: true,
+    }) : null;
     const mayCompare = comparisonReady && matched(ai.aggregations, prior.aggregations);
     siteReports.push({
       id: property.id, website: property.label, property: property.property, platform: property.platform, handle: property.handle,
-      status, ...stats, pagesWithVisibility: pages.visible || null,
+      status, ...stats, comparable: matched(ai.aggregations, overall.aggregations) && !!aiTotal && overall.rows.has(""),
+      pagesWithVisibility: pages.visible || null,
       clicksChange: mayCompare ? change(aiTotal?.clicks, previousTotal?.clicks) : null,
       impressionsChange: mayCompare ? change(aiTotal?.impressions, previousTotal?.impressions) : null,
       dataDate: current.filter(day => day.slices.some(slice => slice.dimension === "total" && slice.rows.length)).at(-1)?.date ?? null,
@@ -172,7 +176,8 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
       backfillNext: sync?.historicalNext && sync.historicalNext >= FIRST_DATE ? sync.historicalNext : null,
       errorCode: sync?.errorCode ?? null, coveredDays: current.length, complete,
       limited: pages.limited || countries.limited || !!devices?.limited,
-      recordCount: sync ? (await prisma.googleAiDay.aggregate({ where: { syncId: sync.id }, _sum: { rowCount: true } }))._sum.rowCount : null,
+      recordCount: stored?._sum.rowCount ?? null, storedDays: stored?._count ?? 0,
+      oldestStoredDate: stored?._min.date ?? null, latestStoredDate: stored?._max.date ?? null,
       timeseries,
       pages: detail && selector ? pages.rows.slice(0, opts.limit) : [],
       countries: countries.rows,
@@ -185,9 +190,7 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
     !selector ? known.filter(site => !properties.some(property => property.property === site.siteId)).map(site => site.siteId) : [];
   const websites = siteReports.filter(site => !site.platform);
   const totalFrom = (rows: typeof websites) => {
-    const withAi = rows.filter(row => row.impressions !== null);
-    const comparable = withAi.length > 0 && rows.every(row => row.complete && row.overallImpressions !== null &&
-      (row.impressions === null || row.impressionShare !== null));
+    const matchedRows = rows.filter(row => row.comparable);
     const sum = (column: "impressions" | "clicks" | "overallImpressions" | "overallClicks" | "pagesWithVisibility", list = rows) => {
       const values = list.flatMap(row => row[column] === null ? [] : [row[column]]);
       return values.length ? values.reduce((a, b) => a + b, 0) : null;
@@ -198,13 +201,14 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
     const overallClicks = sum("overallClicks");
     return {
       impressions, clicks, ctr: percent(clicks, impressions), overallImpressions, overallClicks,
-      impressionShare: comparable ? percent(impressions, overallImpressions) : null,
-      clickShare: comparable ? percent(clicks, overallClicks) : null,
+      impressionShare: percent(sum("impressions", matchedRows), sum("overallImpressions", matchedRows)),
+      clickShare: percent(sum("clicks", matchedRows), sum("overallClicks", matchedRows)),
+      comparableSites: matchedRows.length,
       pagesWithVisibility: sum("pagesWithVisibility"),
       lastSuccessfulSync: rows.flatMap(row => row.lastSuccessfulSync ?? []).sort((a, b) => +b - +a)[0] ?? null,
     };
   };
-  const portfolioRows = selector && !websiteProperties.length ? siteReports : websites;
+  const portfolioRows = (selector && !websiteProperties.length ? siteReports : websites).filter(row => row.status !== "Not Connected");
   const chart = new Map<string, { impressions: number; clicks: number; count: number; comparableAi: number; comparableOverall: number; pairs: number }>();
   for (const site of portfolioRows) {
     for (const point of site.timeseries) {
@@ -252,10 +256,10 @@ export async function readGoogleAi(userId: string, args: Record<string, unknown>
     series: [...chart].sort(([a], [b]) => a.localeCompare(b)).map(([date, point]) => ({
       date, impressions: point.count ? point.impressions : null, clicks: point.count ? point.clicks : null,
       ctr: percent(point.clicks, point.impressions),
-      impressionShare: point.pairs === portfolioRows.length ? percent(point.comparableAi, point.comparableOverall) : null,
+      impressionShare: point.pairs ? percent(point.comparableAi, point.comparableOverall) : null,
     })),
     alerts: alerts.map(alert => ({ ...alert, website: selected.find(property => property.id === alert.propertyId)?.label })),
-    coverage: "Search Console can return only top rows. Page, country and device breakdowns may be incomplete. Empty responses are reported as no data returned.",
+    coverage: "Search Console can return only top rows. Page, country and device breakdowns may be incomplete. Portfolio shares use sites with comparable AI and overall rows.",
   };
 }
 

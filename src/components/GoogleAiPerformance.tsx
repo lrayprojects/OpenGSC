@@ -11,9 +11,9 @@ type Serialized<T> = T extends Date ? string : T extends object ? { [K in keyof 
 type Report = Serialized<Awaited<ReturnType<typeof readGoogleAi>>>;
 type Site = Report["websites"][number];
 const fmt = Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-const number = (value: number | null | undefined) => value == null ? "—" : fmt.format(value);
-const pct = (value: number | null | undefined) => value == null ? "—" : number(value) + "%";
-const timestamp = (value?: string | null) => value ? new Date(value).toLocaleString() : "—";
+const number = (value: number | null | undefined) => value == null ? "–" : fmt.format(value);
+const pct = (value: number | null | undefined) => value == null ? "–" : number(value) + "%";
+const timestamp = (value?: string | null) => value ? new Date(value).toLocaleString() : "–";
 const columns = [
   ["Website", "website"], ["AI Impressions", "impressions"], ["AI Clicks", "clicks"],
   ["AI CTR", "ctr"], ["Impressions Change %", "impressionsChange"], ["Clicks Change %", "clicksChange"],
@@ -182,7 +182,7 @@ export default function GoogleAiPerformance({ siteId }: { siteId?: string }) {
         ["AI Impression Share", pct(data.totals.impressionShare)], ["AI Click Share", pct(data.totals.clickShare)],
         ["Last Successful Sync", timestamp(data.totals.lastSuccessfulSync)],
       ] as const).map(([label, value]) => <div className={styles.card} key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <p className={styles.muted}>{data.coverage}</p>
+      <p className={styles.muted}>{data.coverage} Comparable sites in this period: {data.totals.comparableSites}.</p>
       <div className={styles.grid}>
         <Chart title="AI Impressions Over Time" data={data.series} />
         <Chart title="AI Clicks Over Time" data={data.series} metric="clicks" />
