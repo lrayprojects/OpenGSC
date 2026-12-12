@@ -4,7 +4,7 @@
 
 import { prisma } from "@/lib/prisma";
 import { inspectionInventory } from "./inventory";
-import { classifyPriority, statusIndexed, utcDayStart } from "./queue";
+import { classifyPriority, isIndexedCoverage, statusIndexed, utcDayStart } from "./queue";
 import { quotaToday } from "./quota";
 import { parseIndexInspect } from "./inspect";
 import { INSPECTION_DAILY_LIMIT, type IndexAutoStatus, type IndexInspectSettings, type InspectPriority } from "./types";
@@ -14,9 +14,9 @@ import { INSPECTION_DAILY_LIMIT, type IndexAutoStatus, type IndexInspectSettings
  * site's active sitemap rows. Reuses the queue's own classifier so the numbers the panel shows
  * are exactly the numbers the scheduler acts on.
  */
-export async function queueSnapshot(siteDbId: string, property: string, syncedAt: Date | null) {
+export async function queueSnapshot(siteDbId: string, property: string, syncedAt: Date | null, settings: IndexInspectSettings) {
   const now = new Date();
-  const rows = await inspectionInventory(siteDbId, property, syncedAt);
+  const rows = await inspectionInventory(siteDbId, property, syncedAt, settings);
   const queue: Record<InspectPriority, number> = { new: 0, changed: 0, unknown: 0, discovered: 0, not_indexed: 0, stale_indexed: 0 };
   const reasonCounts = new Map<string, number>();
   let indexed = 0;
@@ -24,7 +24,7 @@ export async function queueSnapshot(siteDbId: string, property: string, syncedAt
   for (const row of rows) {
     const p = classifyPriority(row, now);
     if (p) queue[p]++;
-    const verdict = statusIndexed(row.googleStatus);
+    const verdict = isIndexedCoverage(row.googleCoverage, row.googleVerdict) ?? statusIndexed(row.googleStatus);
     if (verdict === true) indexed++;
     if (verdict === false) {
       notIndexed++;
@@ -102,7 +102,7 @@ export async function indexAutoStatus(userId: string, siteDbId: string): Promise
 
   const settings = parseIndexInspect(site.indexInspect);
   const quota = await quotaToday(site.siteId);
-  const { queue, reasons, indexed, notIndexed } = await queueSnapshot(siteDbId, site.siteId, site.lastSitemapSync);
+  const { queue, reasons, indexed, notIndexed } = await queueSnapshot(siteDbId, site.siteId, site.lastSitemapSync, settings);
   const runtime = await prisma.indexInspectionSchedule.findUnique({ where: { property: site.siteId } });
   const now = Date.now();
   const running = !!runtime?.leaseUntil && runtime.leaseUntil.getTime() > now;

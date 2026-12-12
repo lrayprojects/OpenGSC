@@ -60,30 +60,20 @@ async function optedInSites(): Promise<OptedInSite[]> {
     .filter(s => s.settings.on);
 }
 
-/** Today's IndexCoverageDaily row for one site, computed from its active SitemapUrl rows. */
-async function writeDailyCoverage(site: OptedInSite, day: string): Promise<void> {
-  const [total, grouped] = await Promise.all([
-    prisma.sitemapUrl.count({ where: { siteId: site.id, inventoryStatus: "active" } }),
-    prisma.sitemapUrl.groupBy({
-      by: ["googleCoverage", "googleVerdict", "googleStatus"],
-      where: { siteId: site.id, inventoryStatus: "active" },
-      _count: { _all: true },
-    }),
-  ]);
-
+/** Today's coverage comes from recorded Google results for the latest full sitemap. */
+async function writeDailyCoverage(site: OptedInSite, day: string, syncedAt: Date | null): Promise<void> {
+  const rows = await inspectionInventory(site.id, site.siteId, syncedAt, site.settings);
+  const total = rows.length;
   let indexed = 0;
   let notIndexed = 0;
   const reasons = new Map<string, number>();
-  for (const g of grouped) {
-    const n = g._count._all;
-    // Fresh rows carry (coverage, verdict); rows last inspected before T4 carry only the
-    // combined googleStatus column. Unknown on both → unknown, never a guess.
-    const verdict = isIndexedCoverage(g.googleCoverage ?? null, g.googleVerdict ?? null) ?? statusIndexed(g.googleStatus);
-    if (verdict === true) indexed += n;
-    else if (verdict === false) {
-      notIndexed += n;
-      const reason = g.googleCoverage ?? g.googleStatus ?? "unknown";
-      reasons.set(reason, (reasons.get(reason) ?? 0) + n);
+  for (const row of rows) {
+    const verdict = isIndexedCoverage(row.googleCoverage, row.googleVerdict) ?? statusIndexed(row.googleStatus);
+    if (verdict === true) indexed++;
+    if (verdict === false) {
+      notIndexed++;
+      const reason = row.googleStatus ?? "unknown";
+      reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
     }
   }
   const reasonsJson = JSON.stringify(
@@ -146,7 +136,7 @@ export async function runInspectionBatch(site: OptedInSite, limit: number, autom
       return { outcomes: [], reason: lastError ?? "budget_spent" };
     }
 
-    const rows = await inspectionInventory(site.id, property, syncedAt);
+    const rows = await inspectionInventory(site.id, property, syncedAt, site.settings);
     const candidates = pickInspectBatch(rows, now, Math.min(100, limit * 4));
     const batch: string[] = [];
     for (const { url } of candidates) {
@@ -201,7 +191,7 @@ export async function runInspectionBatch(site: OptedInSite, limit: number, autom
       : failure.error === "property_not_verified" || failure.error === "no_google_account" || failure.error === "google_rate_limit"
         ? failure.error : "google_inspection_failed";
     if (automatic) {
-      await writeDailyCoverage(site, utcDayString(now));
+      await writeDailyCoverage(site, utcDayString(now), syncedAt);
       console.log("[index-cron] " + site.url + ": inspected " + ok + "/" + batch.length + (lastError ? " (" + lastError + ")" : ""));
     }
     return { outcomes, reason: undefined };

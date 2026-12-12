@@ -203,7 +203,7 @@ const DAY_MS = 86_400_000;
  * on one day must not all become due again on the same later day. Settings come from user
  * input, so the day counts are re-clamped to ≥ 1 here as well as on save.
  */
-export function nextCheckAt(outcome: InspectOutcome, settings: IndexInspectSettings, now: Date): Date {
+export function nextCheckAt(outcome: Pick<InspectOutcome, "ok" | "indexed" | "url">, settings: IndexInspectSettings, now: Date): Date {
   const days = outcome.ok
     ? Math.max(1, Math.round(outcome.indexed === true ? settings.recheckIndexedDays : settings.recheckNotIndexedDays))
     : 1;

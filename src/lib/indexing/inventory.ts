@@ -1,17 +1,40 @@
 import { prisma } from "@/lib/prisma";
 import { safeFetch } from "@/lib/security/safeFetch";
-import { sitemapCandidate } from "./queue";
+import { nextCheckAt, sitemapCandidate, statusIndexed } from "./queue";
+import type { IndexInspectSettings } from "./types";
 
-export async function inspectionInventory(siteId: string, property: string, syncedAt: Date | null) {
+export async function inspectionInventory(siteId: string, property: string, syncedAt: Date | null, settings: IndexInspectSettings) {
   if (!syncedAt) return [];
   const rows = await prisma.sitemapUrl.findMany({
     where: { siteId, inventoryStatus: "active", lastSeenAt: syncedAt, sourceSitemap: { not: null } },
     select: {
       url: true, firstSeenAt: true, googleChecked: true, googleNextCheck: true, googleStatus: true,
-      googleCanonical: true, googleAutoRetryAt: true, changeStatus: true, inventoryStatus: true, lastSeenAt: true,
+      googleCanonical: true, googleCoverage: true, googleVerdict: true, googleAutoRetryAt: true, changeStatus: true, inventoryStatus: true, lastSeenAt: true,
     },
   });
-  return rows.filter(row => sitemapCandidate(row.url, property, row.googleCanonical));
+  const eligible = rows.filter(row => sitemapCandidate(row.url, property, row.googleCanonical));
+  const cached = await prisma.pageInspection.findMany({
+    where: { siteId },
+    select: { url: true, status: true, lastInspect: true },
+  });
+  const byUrl = new Map(cached.map(check => [check.url, check]));
+  return eligible.map(row => {
+    const prior = byUrl.get(row.url);
+    if (!prior || (row.googleChecked && row.googleChecked >= prior.lastInspect)) return row;
+    const indexed = statusIndexed(prior.status);
+    if (indexed === null) return row;
+    // A newly imported sitemap row may already have a valid manual Google result.
+    // Reuse it until its regular recheck date unless the page changed or was restored.
+    return {
+      ...row,
+      changeStatus: row.changeStatus === "added" ? "unchanged" : row.changeStatus,
+      googleStatus: prior.status,
+      googleCoverage: null,
+      googleVerdict: null,
+      googleChecked: prior.lastInspect,
+      googleNextCheck: nextCheckAt({ ok: true, indexed, url: row.url }, settings, prior.lastInspect),
+    };
+  });
 }
 
 /** A sitemap entry declares a preferred URL. Reject redirects, failed pages and alternate canonicals. */
