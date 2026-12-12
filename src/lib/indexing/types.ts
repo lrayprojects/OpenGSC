@@ -14,7 +14,7 @@ export const INSPECTION_DAILY_LIMIT = 2000;   // Google, per property
 export const INSPECTION_PER_MINUTE = 60;      // ours; Google allows 600 — we stay 10× below
 export const INSPECTION_TZ = "America/Los_Angeles";
 
-export type InspectPriority = "new" | "changed" | "not_indexed" | "stale_indexed";
+export type InspectPriority = "new" | "changed" | "unknown" | "discovered" | "not_indexed" | "stale_indexed";
 
 export interface InspectCandidate {
   url: string;
@@ -40,6 +40,9 @@ export interface IndexAutoStatus {
   property: string;
   quota: { day: string; used: number; auto: number; limit: number; exhausted: boolean };
   queue: Record<InspectPriority, number>;
+  indexed: number;
+  notIndexed: number;
+  scheduler: { state: "off" | "waiting" | "running" | "scheduled" | "error"; lastCheck: string | null; nextRun: string | null; lastError: string | null };
   coverage: { day: string; total: number; indexed: number; notIndexed: number; unknown: number }[]; // last 90 days
   reasons: { coverageState: string; count: number }[];   // current not-indexed breakdown
   recentLosses: { url: string; lostAt: string; coverageState: string | null; clicks28d: number }[];

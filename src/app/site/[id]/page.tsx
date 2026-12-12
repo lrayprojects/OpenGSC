@@ -5590,7 +5590,9 @@ export default function SitePage({
       )}
 
       {/* ── Indexing tab ── */}
-      {activeTab === "indexing" && <IndexingTab siteDbId={siteDbId} domain={domain} />}
+      {activeTab === "indexing" && (siteDbId
+        ? <IndexingTab key={siteDbId} siteDbId={siteDbId} domain={domain} />
+        : <div role="status" className="card">{siteData ? t("idxMissingSite") : t("loading")}</div>)}
 
       {/* ── Backlinks tab ── */}
       {/* Guests get the profile only — the manual list below it is a working surface with

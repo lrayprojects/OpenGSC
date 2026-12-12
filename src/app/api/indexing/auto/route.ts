@@ -14,7 +14,7 @@ export async function GET(req: Request) {
   const userId = await workspaceUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const siteId = new URL(req.url).searchParams.get("siteId") ?? "";
+  const siteId = new URL(req.url).searchParams.get("siteId")?.trim() ?? "";
   if (!siteId) return NextResponse.json({ error: "siteId required" }, { status: 400 });
 
   try {
@@ -36,9 +36,10 @@ export async function PUT(req: Request) {
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const body = await req.json().catch(() => ({}));
-  const siteId = String(body.siteId ?? "");
-  if (!siteId || typeof body.settings !== "object" || body.settings === null) {
-    return NextResponse.json({ error: "siteId and settings required" }, { status: 400 });
+  const siteId = typeof body.siteId === "string" ? body.siteId.trim() : "";
+  if (!siteId) return NextResponse.json({ error: "siteId required" }, { status: 400 });
+  if (typeof body.settings !== "object" || body.settings === null || Array.isArray(body.settings)) {
+    return NextResponse.json({ error: "settings must be an object" }, { status: 400 });
   }
   const site = await prisma.site.findFirst({ where: { id: siteId, userId }, select: { id: true } });
   if (!site) return NextResponse.json({ error: "not_found" }, { status: 404 });

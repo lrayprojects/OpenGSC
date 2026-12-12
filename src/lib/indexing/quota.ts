@@ -67,6 +67,24 @@ export async function recordInspections(property: string, n: number, opts: { aut
   });
 }
 
+/** Reserve each actual provider attempt before the call, atomically across workers. */
+export async function reserveInspection(property: string, autoBudget?: number): Promise<boolean> {
+  const day = pacificDay(new Date());
+  await prisma.inspectionQuota.upsert({
+    where: { property_day: { property, day } },
+    create: { property, day },
+    update: { day },
+  });
+  const reserved = await prisma.inspectionQuota.updateMany({
+    where: {
+      property, day, exhaustedAt: null, used: { lt: INSPECTION_DAILY_LIMIT },
+      ...(autoBudget !== undefined ? { auto: { lt: autoBudget } } : {}),
+    },
+    data: { used: { increment: 1 }, ...(autoBudget !== undefined ? { auto: { increment: 1 } } : {}) },
+  });
+  return reserved.count === 1;
+}
+
 /** How many more inspections the auto queue may spend on this property today. */
 export async function remainingToday(property: string, autoBudget: number): Promise<number> {
   const q = await quotaToday(property);

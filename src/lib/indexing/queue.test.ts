@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { sitemapCandidate } from "./queue";
 import test from "node:test";
 import {
   pacificDay, utcDayStart, msUntilPacificMidnight,
@@ -121,6 +122,28 @@ test("pickInspectBatch: never-checked URLs go freshest-first", () => {
     row("/mid-page", { googleChecked: null, firstSeenAt: new Date("2026-06-01T00:00:00Z") }),
   ];
   assert.deepEqual(pickInspectBatch(rows, NOW, 10).map(b => b.url), ["/fresh-page", "/mid-page", "/old-page"]);
+});
+
+test("unknown and discovered URLs precede stale indexed URLs and honor the retry cooldown", () => {
+  const due = { googleNextCheck: NOW };
+  const pendingRetry = new Date(NOW.getTime() + 60_000);
+  const rows = [
+    row("/indexed", { ...due, googleStatus: "Submitted and indexed" }),
+    row("/discovered", { ...due, googleStatus: "Discovered - currently not indexed" }),
+    row("/unknown", { ...due, googleStatus: "URL is unknown to Google" }),
+    row("/cooldown", { googleChecked: null, googleAutoRetryAt: pendingRetry }),
+  ];
+  assert.deepEqual(pickInspectBatch(rows, NOW, 10).map(item => item.url), [
+    "/unknown", "/discovered", "/indexed",
+  ]);
+});
+
+test("sitemap candidates stay within the verified property and exclude alternate canonicals", () => {
+  const property = "sc-domain:example.com";
+  assert.equal(sitemapCandidate("https://example.com/blog", property, null), true);
+  assert.equal(sitemapCandidate("https://example.com.evil.test/blog", property, null), false);
+  assert.equal(sitemapCandidate("https://example.com/blog#fragment", property, null), false);
+  assert.equal(sitemapCandidate("https://example.com/blog", property, "https://example.com/other"), false);
 });
 
 test("pickInspectBatch: changed requires the inspection to predate the change", () => {

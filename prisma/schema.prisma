@@ -321,6 +321,7 @@ model SitemapUrl {
   googleVerdict   String?   // PASS | NEUTRAL | FAIL | PARTIAL | VERDICT_UNSPECIFIED (raw from the API)
   googleLastCrawl DateTime?
   googleCanonical String?   // Google-selected canonical, when it differs from the URL it is worth showing
+  googleAutoRetryAt DateTime? // cooldown after an automatic attempt or failed canonical validation
   googleNextCheck DateTime? // when the auto-inspection queue may pick this URL again (T4)
 
   // XML River check
@@ -2163,6 +2164,16 @@ model UptimeIncident {
 // Google's URL Inspection quota is 2000/day and 600/min PER PROPERTY, reset at midnight
 // America/Los_Angeles. Every inspection from any path (manual button, MCP inspect_url, the
 // auto queue) increments the same row, so the auto queue never starves the manual button.
+model IndexInspectionSchedule {
+  property     String    @id
+  leaseToken   String?
+  leaseUntil   DateTime?
+  lastTick     DateTime?
+  nextTick     DateTime?
+  lastSuccess  DateTime?
+  lastError    String?
+}
+
 model InspectionQuota {
   property String   // Site.siteId, e.g. "sc-domain:example.com"
   day      String   // "YYYY-MM-DD" in America/Los_Angeles

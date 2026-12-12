@@ -3,36 +3,31 @@
 // queue counts, the 90-day coverage series, why-not-indexed reasons and recent losses.
 
 import { prisma } from "@/lib/prisma";
+import { inspectionInventory } from "./inventory";
 import { classifyPriority, statusIndexed, utcDayStart } from "./queue";
 import { quotaToday } from "./quota";
 import { parseIndexInspect } from "./inspect";
 import { INSPECTION_DAILY_LIMIT, type IndexAutoStatus, type IndexInspectSettings, type InspectPriority } from "./types";
-
-const QUEUE_SELECT = {
-  url: true, firstSeenAt: true, googleChecked: true, googleNextCheck: true,
-  googleStatus: true, changeStatus: true, inventoryStatus: true, lastSeenAt: true,
-} as const;
 
 /**
  * Priority-queue counts and the current not-indexed reason breakdown, from one pass over the
  * site's active sitemap rows. Reuses the queue's own classifier so the numbers the panel shows
  * are exactly the numbers the scheduler acts on.
  */
-export async function queueSnapshot(siteDbId: string): Promise<{
-  queue: Record<InspectPriority, number>;
-  reasons: { coverageState: string; count: number }[];
-}> {
+export async function queueSnapshot(siteDbId: string, property: string, syncedAt: Date | null) {
   const now = new Date();
-  const rows = await prisma.sitemapUrl.findMany({
-    where: { siteId: siteDbId, inventoryStatus: "active" },
-    select: QUEUE_SELECT,
-  });
-  const queue: Record<InspectPriority, number> = { new: 0, changed: 0, not_indexed: 0, stale_indexed: 0 };
+  const rows = await inspectionInventory(siteDbId, property, syncedAt);
+  const queue: Record<InspectPriority, number> = { new: 0, changed: 0, unknown: 0, discovered: 0, not_indexed: 0, stale_indexed: 0 };
   const reasonCounts = new Map<string, number>();
+  let indexed = 0;
+  let notIndexed = 0;
   for (const row of rows) {
     const p = classifyPriority(row, now);
     if (p) queue[p]++;
-    if (statusIndexed(row.googleStatus) === false) {
+    const verdict = statusIndexed(row.googleStatus);
+    if (verdict === true) indexed++;
+    if (verdict === false) {
+      notIndexed++;
       const reason = row.googleStatus ?? "unknown";
       reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
     }
@@ -40,7 +35,7 @@ export async function queueSnapshot(siteDbId: string): Promise<{
   const reasons = [...reasonCounts.entries()]
     .map(([coverageState, count]) => ({ coverageState, count }))
     .sort((a, b) => b.count - a.count || a.coverageState.localeCompare(b.coverageState));
-  return { queue, reasons };
+  return { queue, reasons, indexed, notIndexed };
 }
 
 export interface IndexLoss {
@@ -101,13 +96,19 @@ export async function collectLosses(siteDbId: string, days: number, limit: numbe
 export async function indexAutoStatus(userId: string, siteDbId: string): Promise<IndexAutoStatus | null> {
   const site = await prisma.site.findFirst({
     where: { id: siteDbId, userId },
-    select: { siteId: true, indexInspect: true },
+    select: { siteId: true, indexInspect: true, lastSitemapSync: true, archivedAt: true },
   });
   if (!site) return null;
 
   const settings = parseIndexInspect(site.indexInspect);
   const quota = await quotaToday(site.siteId);
-  const { queue, reasons } = await queueSnapshot(siteDbId);
+  const { queue, reasons, indexed, notIndexed } = await queueSnapshot(siteDbId, site.siteId, site.lastSitemapSync);
+  const runtime = await prisma.indexInspectionSchedule.findUnique({ where: { property: site.siteId } });
+  const now = Date.now();
+  const running = !!runtime?.leaseUntil && runtime.leaseUntil.getTime() > now;
+  const waiting = !!runtime?.nextTick && runtime.nextTick.getTime() >= now - 60_000;
+  const schedulerState = !settings.on || site.archivedAt ? "off"
+    : running ? "running" : !waiting ? "waiting" : runtime?.lastError ? "error" : "scheduled";
 
   const coverageRows = await prisma.indexCoverageDaily.findMany({
     where: { siteId: siteDbId },
@@ -127,6 +128,14 @@ export async function indexAutoStatus(userId: string, siteDbId: string): Promise
     property: site.siteId,
     quota: { day: quota.day, used: quota.used, auto: quota.auto, limit: INSPECTION_DAILY_LIMIT, exhausted: quota.exhausted },
     queue,
+    indexed,
+    notIndexed,
+    scheduler: {
+      state: schedulerState,
+      lastCheck: runtime?.lastSuccess?.toISOString() ?? null,
+      nextRun: schedulerState !== "off" && waiting ? runtime?.nextTick?.toISOString() ?? null : null,
+      lastError: runtime?.lastError ?? null,
+    },
     coverage,
     reasons,
     recentLosses,

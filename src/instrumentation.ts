@@ -7,6 +7,8 @@ export async function register() {
       const { startGoogleAiScheduler } = await import('@/lib/googleAi/sync');
       startGoogleAiScheduler();
     }
+    const { startIndexScheduler } = await import('@/lib/indexing/scheduler');
+    startIndexScheduler();
     // On-demand installations must not poll providers or run scheduled work.
     // Manual routes and MCP tools remain available; remove the flag to restore schedules.
     if (process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED === "1") {
@@ -45,9 +47,6 @@ export async function register() {
     // Uptime monitor: HTTP checks every few minutes, alerts on up→down→up transitions only.
     const { startUptimeScheduler } = await import('@/lib/uptime/scheduler');
     startUptimeScheduler();
-    // Automatic URL Inspection inside Google's free per-property quota (resets at midnight PT).
-    const { startIndexScheduler } = await import('@/lib/indexing/scheduler');
-    startIndexScheduler();
     // Brand mentions: Google News RSS + Wikipedia/Wikidata once a day per opted-in site.
     const { startMentionsScheduler } = await import('@/lib/mentions/scheduler');
     startMentionsScheduler();

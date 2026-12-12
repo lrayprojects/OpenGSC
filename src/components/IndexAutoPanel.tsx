@@ -67,10 +67,10 @@ const SERIES = [
 
 /** Stacked-area coverage chart: indexed at the base, not-indexed on top of it, unknown on top. */
 function CoverageChart({ days, t }: { days: IndexAutoStatus["coverage"]; t: (k: never) => string }) {
-  if (!days || days.length < 2) return null;
+  if (!days.length) return null;
   const W = 620, H = 120, PAD = 3;
   const maxTotal = Math.max(1, ...days.map(d => d.total || d.indexed + d.notIndexed + d.unknown));
-  const x = (i: number) => PAD + (i / (days.length - 1)) * (W - PAD * 2);
+  const x = (i: number) => days.length === 1 ? W / 2 : PAD + (i / (days.length - 1)) * (W - PAD * 2);
   const h = (v: number) => (v / maxTotal) * (H - PAD * 2);
 
   // Cumulative boundaries bottom-up; each band is the polygon between two of them.
@@ -94,6 +94,12 @@ function CoverageChart({ days, t }: { days: IndexAutoStatus["coverage"]; t: (k: 
     <div>
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ display: "block" }} role="img" aria-label={aria}>
         {SERIES.map((s, k) => {
+          if (days.length === 1) {
+            return <rect key={s.key} x={W / 2 - 15} y={H - PAD - h(cum[0][k])}
+              width={30} height={h(last[s.key])} fill={s.color} opacity={0.75}>
+              <title>{`${last.day} · ${labels[s.key]}: ${last[s.key]}`}</title>
+            </rect>;
+          }
           const top = boundary(k);
           const bottom = [...(k === 0 ? base : boundary(k - 1))].reverse();
           return <polygon key={s.key} points={[...top, ...bottom].join(" ")} fill={s.color} opacity={0.75}>
@@ -200,6 +206,7 @@ export default function IndexAutoPanel({ siteDbId, domain }: { siteDbId: string;
       if (d.notMigrated) { setNotMigrated(true); return; }
       if (d.error) { setMsg(String(d.error)); return; }
       if (d.reason === "quota_exhausted") setMsg(`⚠ ${t("idxAutoExhausted")}`);
+      else if (d.reason === "busy") setMsg(t("idxScheduler_running"));
       else if (d.reason === "budget_spent") setMsg(`· ${t("idxAutoBudget")}: 0`);
       else setMsg(`✓ ${t("idxAutoRunDone").replace("{n}", String(d.inspected)).replace("{indexed}", String(d.indexed)).replace("{not}", String(d.notIndexed))}`);
       await load();
@@ -307,6 +314,15 @@ export default function IndexAutoPanel({ siteDbId, domain }: { siteDbId: string;
           {msg}
         </div>
       )}
+
+      <div style={{ fontSize: "12px", display: "grid", gap: "4px" }}>
+        <span>{t("idxScheduler")}: {t(`idxScheduler_${status.scheduler.state}`)}</span>
+        <span>{t("idxLastCheck")}: {status.scheduler.lastCheck ? new Date(status.scheduler.lastCheck).toLocaleString() : "—"}</span>
+        <span>{t("idxNextRun")}: {status.scheduler.nextRun ? new Date(status.scheduler.nextRun).toLocaleString() : "—"}</span>
+        <span>{t("idxQuotaRemaining")}: {status.quota.exhausted ? 0 : Math.max(0, status.quota.limit - status.quota.used)}</span>
+        <span>{t("idxAutoIndexed")}: {status.indexed} · {t("idxAutoNotIndexed")}: {status.notIndexed}</span>
+        {status.scheduler.lastError && <span>{t("idxLastError")}: {status.scheduler.lastError.replaceAll("_", " ")}</span>}
+      </div>
 
       {/* site: estimate (wave-nov N6) — Google's quota cannot reach everything; the SERP can.
           Always labelled as an estimate from the search results, never as Google's verdict. */}
@@ -429,9 +445,9 @@ export default function IndexAutoPanel({ siteDbId, domain }: { siteDbId: string;
 
           {/* queue */}
           <div>
-            <h4 style={sectionTitle}>{t("idxAutoQueue")}</h4>
+            <h4 style={sectionTitle}>{t("idxAutoQueue")} ({Object.values(status.queue).reduce((total, count) => total + count, 0)})</h4>
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "6px" }}>
-              {(["new", "changed", "not_indexed", "stale_indexed"] as const).map(p => (
+              {(["new", "changed", "unknown", "discovered", "not_indexed", "stale_indexed"] as const).map(p => (
                 <span key={p} title={t(`idxAutoPri_${p}`)}
                   style={{ fontSize: "11px", padding: "3px 10px", borderRadius: "999px", border: "1px solid var(--color-border)", display: "inline-flex", gap: "6px", alignItems: "center" }}>
                   {t(`idxAutoPri_${p}`)}
@@ -442,7 +458,7 @@ export default function IndexAutoPanel({ siteDbId, domain }: { siteDbId: string;
           </div>
 
           {/* coverage */}
-          {status.coverage.length >= 2 && (
+          {status.coverage.length > 0 && (
             <div>
               <h4 style={sectionTitle}>{t("idxAutoCoverage")}</h4>
               <div style={{ marginTop: "6px" }}>

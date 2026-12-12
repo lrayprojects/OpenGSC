@@ -14,7 +14,7 @@ import { prisma } from "@/lib/prisma";
 import { getUserGoogleAccounts, makeOAuth2, type GscAccount } from "@/lib/gscQuery";
 import { loggedFetch } from "@/lib/providerLog/log";
 import { isIndexedCoverage, nextCheckAt, utcDayStart } from "./queue";
-import { quotaToday, recordInspections } from "./quota";
+import { quotaToday, recordInspections, reserveInspection } from "./quota";
 import {
   DEFAULT_INDEX_INSPECT, INSPECTION_PER_MINUTE,
   type IndexInspectSettings, type InspectOutcome,
@@ -56,7 +56,7 @@ export function inspectionSiteUrls(siteId: string): string[] {
 /** Parse Site.indexInspect (JSON) with defensive clamping — the stored copy may predate T4. */
 export function parseIndexInspect(raw: string | null | undefined): IndexInspectSettings {
   let s: Partial<IndexInspectSettings> = {};
-  try { s = raw ? JSON.parse(raw) : {}; } catch { s = {}; }
+  try { s = raw ? JSON.parse(raw) ?? {} : {}; } catch { s = {}; }
   return {
     on: s.on === true,
     dailyBudget: Math.min(1800, Math.max(0, Math.round(Number(s.dailyBudget ?? DEFAULT_INDEX_INSPECT.dailyBudget)) || 0)),
@@ -78,11 +78,13 @@ interface ApiIndexStatus {
 type SingleResult =
   | { kind: "ok"; r: ApiIndexStatus }
   | { kind: "quota" }
+  | { kind: "budget" }
+  | { kind: "rate" }
   | { kind: "ownership" }
   | { kind: "error"; detail: string };
 
 /** Inspect one URL, trying each (siteUrl form × linked account) until one answers. */
-async function inspectOne(url: string, siteUrls: string[], accounts: GscAccount[]): Promise<SingleResult> {
+async function inspectOne(url: string, siteUrls: string[], accounts: GscAccount[], reserve: () => Promise<boolean>): Promise<SingleResult> {
   let sawOwnership = false;
   let lastDetail = "inspection_failed";
   for (const account of accounts) {
@@ -91,6 +93,7 @@ async function inspectOne(url: string, siteUrls: string[], accounts: GscAccount[
         const oauth2 = makeOAuth2(account);
         const { token } = await oauth2.getAccessToken();
         if (!token) { lastDetail = "no_access_token"; continue; }
+        if (!await reserve()) return { kind: "budget" };
         const { res, call } = await loggedFetch(INSPECT_API, {
           method: "POST",
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -100,12 +103,18 @@ async function inspectOne(url: string, siteUrls: string[], accounts: GscAccount[
         const body = await res.json().catch(() => ({} as { error?: { message?: string } }));
         const message = String((body as { error?: { message?: string } }).error?.message ?? "");
         if (res.ok) {
-          const r = (body as { inspectionResult?: { indexStatusResult?: ApiIndexStatus } }).inspectionResult?.indexStatusResult ?? {};
+          const r = (body as { inspectionResult?: { indexStatusResult?: ApiIndexStatus } }).inspectionResult?.indexStatusResult;
+          if (!r?.verdict && !r?.coverageState) {
+            call.finish({ status: res.status, error: "missing_index_status" });
+            return { kind: "error", detail: "missing_index_status" };
+          }
           call.finish({ status: res.status, responseBody: body });
-          return { kind: "ok", r };
+          return { kind: "ok", r: r! };
         }
         call.finish({ status: res.status, error: message || `HTTP ${res.status}`, responseBody: body });
-        if (isQuotaError(res.status, message)) return { kind: "quota" };
+        if (isQuotaError(res.status, message)) {
+          return /daily|per day|\/day/i.test(message) ? { kind: "quota" } : { kind: "rate" };
+        }
         if (isOwnershipError(res.status, message)) { sawOwnership = true; continue; }
         lastDetail = `HTTP ${res.status}: ${message || "inspection_failed"}`.slice(0, 300);
         // any other failure (expired token that refused to refresh, 5xx…) → next form/account
@@ -204,7 +213,7 @@ async function persistInspection(
  *  - a 429 mid-run → the ledger is marked exhausted and every remaining URL gets
  *    `quotaExhausted: true` without calling Google again.
  */
-export async function inspectUrls(userId: string, siteDbId: string, urls: string[], opts: { auto: boolean }): Promise<InspectOutcome[]> {
+export async function inspectUrls(userId: string, siteDbId: string, urls: string[], opts: { auto: boolean; beforeUrl?: (url: string) => Promise<"skip" | "stop" | number> }): Promise<InspectOutcome[]> {
   const site = await prisma.site.findFirst({
     where: { id: siteDbId, userId },
     select: { siteId: true, indexInspect: true },
@@ -235,17 +244,25 @@ export async function inspectUrls(userId: string, siteDbId: string, urls: string
     if (!first) await sleep(PAUSE_MS);
     first = false;
 
-    const result = await inspectOne(url, siteUrls, accounts);
+    const budget = await opts.beforeUrl?.(url);
+    if (budget === "stop") break;
+    if (budget === "skip") continue;
+    const result = await inspectOne(url, siteUrls, accounts,
+      () => reserveInspection(property, opts.auto ? budget ?? settings.dailyBudget : undefined));
+    if (result.kind === "budget") break;
 
     if (result.kind === "ok") {
-      await recordInspections(property, 1, { auto: opts.auto });
       outcomes.push(await persistInspection(siteDbId, url, result.r, settings, new Date()));
     } else if (result.kind === "quota") {
-      await recordInspections(property, 1, { auto: opts.auto, errors: 1, exhausted: true });
+      await recordInspections(property, 0, { auto: opts.auto, errors: 1, exhausted: true });
       exhausted = true;
       outcomes.push(failedOutcome(url, "quota_exhausted", true));
+    } else if (result.kind === "rate") {
+      await recordInspections(property, 0, { auto: opts.auto, errors: 1 });
+      hardError = "google_rate_limit";
+      outcomes.push(failedOutcome(url, hardError));
     } else if (result.kind === "ownership") {
-      await recordInspections(property, 1, { auto: opts.auto, errors: 1 });
+      await recordInspections(property, 0, { auto: opts.auto, errors: 1 });
       hardError = "property_not_verified";
       outcomes.push(failedOutcome(url, hardError));
     } else {

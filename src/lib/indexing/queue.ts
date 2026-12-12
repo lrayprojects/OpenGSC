@@ -95,6 +95,22 @@ export function statusIndexed(status: string | null): boolean | null {
   return isIndexedCoverage(status, status);
 }
 
+/** Only normalized, in-property sitemap URLs with no known alternate canonical. */
+export function sitemapCandidate(url: string, property: string, canonical: string | null): boolean {
+  try {
+    const parsed = new URL(url);
+    if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password || parsed.hash || parsed.href !== url) return false;
+    if (canonical && new URL(canonical).href !== url) return false;
+    if (property.startsWith("sc-domain:")) {
+      const domain = property.slice(10).toLowerCase();
+      return parsed.hostname === domain || parsed.hostname.endsWith("." + domain);
+    }
+    return url.startsWith(property);
+  } catch { return false; }
+}
+
+export const INSPECTION_PRIORITIES = ["new", "changed", "unknown", "discovered", "not_indexed", "stale_indexed"] as const;
+
 // ─── priority queue ───────────────────────────────────────────────────────────
 
 /** The row shape `pickInspectBatch` classifies. `lastSeenAt` is optional only for contract
@@ -108,6 +124,7 @@ export interface InspectRow {
   changeStatus: string;
   inventoryStatus: string;
   lastSeenAt?: Date | null;
+  googleAutoRetryAt?: Date | null;
 }
 
 const CHANGED_STATUSES = new Set(["added", "changed", "restored"]);
@@ -122,6 +139,7 @@ const CHANGED_STATUSES = new Set(["added", "changed", "restored"]);
  */
 export function classifyPriority(row: InspectRow, now: Date): InspectPriority | null {
   if (row.inventoryStatus !== "active") return null;
+  if (row.googleAutoRetryAt && row.googleAutoRetryAt > now) return null;
   if (row.googleChecked == null) return "new";
   // Content changed after the last inspection. Without lastSeenAt (contract rows may omit it)
   // the changeStatus alone is the evidence the inventory sync left, so it still counts.
@@ -131,6 +149,8 @@ export function classifyPriority(row: InspectRow, now: Date): InspectPriority | 
   }
   if (row.googleNextCheck != null && row.googleNextCheck.getTime() <= now.getTime()) {
     const prev = statusIndexed(row.googleStatus);
+    if (row.googleStatus?.toLowerCase() === "url is unknown to google" || prev === null) return "unknown";
+    if (row.googleStatus?.toLowerCase() === "discovered - currently not indexed") return "discovered";
     if (prev === false) return "not_indexed";
     if (prev === true) return "stale_indexed";
   }
@@ -144,16 +164,16 @@ export function classifyPriority(row: InspectRow, now: Date): InspectPriority | 
  * so the same database always yields the same batch, whatever order Prisma returned rows in.
  */
 export function pickInspectBatch(rows: InspectRow[], now: Date, limit: number): InspectCandidate[] {
-  const buckets: Record<InspectPriority, InspectRow[]> = { new: [], changed: [], not_indexed: [], stale_indexed: [] };
+  const buckets: Record<InspectPriority, InspectRow[]> = { new: [], changed: [], unknown: [], discovered: [], not_indexed: [], stale_indexed: [] };
   for (const row of rows) {
     const p = classifyPriority(row, now);
     if (p) buckets[p].push(row);
   }
   buckets.new.sort((a, b) => b.firstSeenAt.getTime() - a.firstSeenAt.getTime() || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
-  for (const key of ["changed", "not_indexed", "stale_indexed"] as const) {
+  for (const key of INSPECTION_PRIORITIES.slice(1)) {
     buckets[key].sort((a, b) => (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
   }
-  const ordered = [...buckets.new, ...buckets.changed, ...buckets.not_indexed, ...buckets.stale_indexed];
+  const ordered = INSPECTION_PRIORITIES.flatMap(priority => buckets[priority]);
   return ordered.slice(0, Math.max(0, limit)).map(row => ({
     url: row.url,
     priority: classifyPriority(row, now) as InspectPriority,

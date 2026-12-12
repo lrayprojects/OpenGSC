@@ -6,17 +6,13 @@
 // operation runs inside withCallContext so the Google calls land in the provider log under the
 // site owner.
 //
-// Tick = 10 min, three jobs:
-//   1. daily coverage: for every opted-in site, write today's IndexCoverageDaily row if it
-//      doesn't exist yet (the first tick after 00:00 UTC; restart-safe because existence is
-//      checked in the database, not in memory);
-//   2. auto inspections: portion = ceil(remaining / 10-min-slots-left-before-midnight-PT),
-//      capped at 100 per site per tick, so the day's quota smears across the day and a dropped
-//      page is found within hours; sites of one owner are visited round-robin so one 5 000-URL
-//      site cannot eat every tick;
-//   3. loss alert: pages that flipped indexed → not-indexed with clicks in the last 28 days,
-//      one notification per site per UTC day (AlertEvent dedupe).
+// Each opted-in property can run every 10 minutes. A database lease prevents overlap.
+// Refresh the sitemap when stale, inspect a bounded batch, update real coverage and
+// deduplicate loss alerts per site and UTC day.
 
+import { randomUUID } from "node:crypto";
+import { syncSitemapInventory } from "@/lib/sitemap/sync";
+import { inspectionInventory, liveCanonical } from "./inventory";
 import { prisma } from "@/lib/prisma";
 import { notifyUser } from "@/lib/notify";
 import { NOTIFY_L, normalizeLang, type NotifyLang } from "@/lib/notifyI18n";
@@ -24,15 +20,18 @@ import { rawQuery } from "@/lib/db/raw";
 import { resolveCaptureBodies } from "@/lib/providerLog/bodies";
 import { withCallContext } from "@/lib/providerLog/context";
 import { isIndexedCoverage, msUntilPacificMidnight, pickInspectBatch, statusIndexed, utcDayString } from "./queue";
-import { indexingTablesMissing, remainingToday } from "./quota";
+import { indexingTablesMissing, remainingToday, quotaToday } from "./quota";
 import { inspectUrls, parseIndexInspect } from "./inspect";
 import { collectLosses } from "./status";
 
 const TICK_MS = 10 * 60_000;          // the contract's 10-minute tick
 const TICK_BUDGET_MS = 8 * 60_000;    // leave 2 min of the tick free; pacing alone is ≥1 s/URL
-const FIRST_TICK_MS = 90_000;         // first pass shortly after boot, like the other loops
-const PER_SITE_PER_TICK = 100;        // hard cap per site per tick, whatever the smear says
+const FIRST_TICK_MS = 15_000;         // first pass shortly after boot, like the other loops
+const PER_SITE_PER_TICK = 8;        // hard cap per site per tick, whatever the smear says
 const COVERAGE_WINDOW_DAYS = 90;      // rows older than this are pruned by the coverage write
+
+const LEASE_MS = 5 * 60_000;
+const SITEMAP_MAX_AGE_MS = 24 * 60 * 60_000;
 
 let started = false;
 let running = false;
@@ -47,26 +46,22 @@ interface OptedInSite {
   siteId: string; // the GSC property (quota ledger key)
   url: string;
   settings: ReturnType<typeof parseIndexInspect>;
+  sitemapUrl: string | null;
+  lastSitemapSync: Date | null;
 }
 
 async function optedInSites(): Promise<OptedInSite[]> {
   const sites = await prisma.site.findMany({
-    where: { indexInspect: { not: null } },
-    select: { id: true, userId: true, siteId: true, url: true, indexInspect: true },
+    where: { indexInspect: { not: null }, archivedAt: null },
+    select: { id: true, userId: true, siteId: true, url: true, indexInspect: true, sitemapUrl: true, lastSitemapSync: true },
   });
   return sites
-    .map(s => ({ id: s.id, userId: s.userId, siteId: s.siteId, url: s.url, settings: parseIndexInspect(s.indexInspect) }))
+    .map(s => ({ ...s, settings: parseIndexInspect(s.indexInspect) }))
     .filter(s => s.settings.on);
 }
 
 /** Today's IndexCoverageDaily row for one site, computed from its active SitemapUrl rows. */
 async function writeDailyCoverage(site: OptedInSite, day: string): Promise<void> {
-  const existing = await prisma.indexCoverageDaily.findUnique({
-    where: { siteId_day: { siteId: site.id, day } },
-    select: { day: true },
-  });
-  if (existing) return; // first tick after 00:00 UTC already wrote it
-
   const [total, grouped] = await Promise.all([
     prisma.sitemapUrl.count({ where: { siteId: site.id, inventoryStatus: "active" } }),
     prisma.sitemapUrl.groupBy({
@@ -106,35 +101,119 @@ async function writeDailyCoverage(site: OptedInSite, day: string): Promise<void>
   }).catch(() => { /* prune is best-effort */ });
 }
 
-/** One site's auto batch for this tick, then the inspections themselves. */
-async function runSiteBatch(site: OptedInSite, now: Date): Promise<number> {
-  const remaining = await remainingToday(site.siteId, site.settings.dailyBudget);
-  if (remaining <= 0) return 0;
-
-  // Smear the day's remaining budget over the 10-minute slots left before the Pacific reset.
-  const slots = Math.max(1, Math.ceil(msUntilPacificMidnight(now) / TICK_MS));
-  const portion = Math.min(PER_SITE_PER_TICK, remaining, Math.ceil(remaining / slots));
-  if (portion <= 0) return 0;
-
-  const rows = await prisma.sitemapUrl.findMany({
-    where: { siteId: site.id, inventoryStatus: "active" },
-    select: {
-      url: true, firstSeenAt: true, googleChecked: true, googleNextCheck: true,
-      googleStatus: true, changeStatus: true, inventoryStatus: true, lastSeenAt: true,
-    },
+/** Share one property lease between the scheduler and the run-now action. */
+export async function runInspectionBatch(site: OptedInSite, limit: number, automatic: boolean) {
+  const now = new Date();
+  const leaseToken = randomUUID();
+  const property = site.siteId;
+  const nextTick = new Date(now.getTime() + TICK_MS);
+  const schedule = await prisma.indexInspectionSchedule.findUnique({
+    where: { property }, select: { nextTick: true },
   });
-  const batch = pickInspectBatch(rows, new Date(), portion).map(c => c.url);
-  if (!batch.length) return 0;
+  if (automatic && schedule?.nextTick && schedule.nextTick > now) return { outcomes: [], reason: "not_due" };
+  if (!schedule) {
+    await prisma.indexInspectionSchedule.upsert({ where: { property }, create: { property }, update: { property } });
+  }
+  const acquired = await prisma.indexInspectionSchedule.updateMany({
+    where: {
+      property,
+      OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
+      ...(automatic ? { AND: [{ OR: [{ nextTick: null }, { nextTick: { lte: now } }] }] } : {}),
+    },
+    data: { leaseToken, leaseUntil: new Date(now.getTime() + LEASE_MS),
+      ...(automatic ? { lastTick: now, nextTick } : {}) },
+  });
+  if (!acquired.count) return { outcomes: [], reason: "busy" };
 
-  const captureBodies = await resolveCaptureBodies(site.userId);
-  const outcomes = await withCallContext(
-    { userId: site.userId, feature: "index-cron", captureBodies },
-    () => inspectUrls(site.userId, site.id, batch, { auto: true }),
-  );
-  const ok = outcomes.filter(o => o.ok).length;
-  const exhausted = outcomes.some(o => o.quotaExhausted);
-  console.log(`[index-cron] ${site.url}: inspected ${ok}/${batch.length}${exhausted ? " (quota exhausted — stopping for today)" : ""}`);
-  return ok;
+  let lastError: string | null = null;
+  let lastSuccess: Date | undefined;
+  try {
+    let syncedAt = site.lastSitemapSync;
+    if (automatic && (!syncedAt || now.getTime() - syncedAt.getTime() >= SITEMAP_MAX_AGE_MS)) {
+      const sync = await syncSitemapInventory(site);
+      const result = await sync.json();
+      if (!sync.ok || result.partial) {
+        lastError = result.error === "sync_running" ? "sitemap_sync_running" : "sitemap_refresh_failed";
+        return { outcomes: [], reason: lastError };
+      }
+      syncedAt = new Date(result.syncedAt);
+    }
+
+    const remaining = await remainingToday(property, site.settings.dailyBudget);
+    if (!remaining) {
+      const quota = await quotaToday(property);
+      lastError = quota.exhausted ? "quota_exhausted" : null;
+      return { outcomes: [], reason: lastError ?? "budget_spent" };
+    }
+
+    const rows = await inspectionInventory(site.id, property, syncedAt);
+    const candidates = pickInspectBatch(rows, now, Math.min(100, limit * 4));
+    const batch: string[] = [];
+    for (const { url } of candidates) {
+      if (batch.length >= Math.min(limit, remaining)) break;
+      try {
+        if (await liveCanonical(url)) {
+          batch.push(url);
+          continue;
+        }
+        // Give later candidates a turn on the next tick. Revalidate this URL tomorrow.
+        await prisma.sitemapUrl.updateMany({
+          where: { siteId: site.id, url, lastSeenAt: syncedAt ?? undefined },
+          data: { googleAutoRetryAt: new Date(now.getTime() + SITEMAP_MAX_AGE_MS) },
+        });
+      } catch {
+        lastError = "sitemap_url_validation_failed";
+      }
+    }
+
+    const captureBodies = await resolveCaptureBodies(site.userId);
+    const outcomes = await withCallContext(
+      { userId: site.userId, feature: automatic ? "index-cron" : "index-run-now", captureBodies },
+      () => inspectUrls(site.userId, site.id, batch, {
+        auto: true,
+        beforeUrl: async url => {
+          const current = await prisma.site.findUnique({
+            where: { id: site.id }, select: { indexInspect: true, archivedAt: true },
+          });
+          const settings = parseIndexInspect(current?.indexInspect);
+          if (!current || current.archivedAt || (automatic && !settings.on)) return "stop";
+          const clock = new Date();
+          const renewed = await prisma.indexInspectionSchedule.updateMany({
+            where: { property, leaseToken, leaseUntil: { gt: clock } },
+            data: { leaseUntil: new Date(clock.getTime() + LEASE_MS) },
+          });
+          if (!renewed.count) return "stop";
+          const claimed = await prisma.sitemapUrl.updateMany({
+            where: {
+              siteId: site.id, url, inventoryStatus: "active", lastSeenAt: syncedAt ?? undefined,
+              OR: [{ googleAutoRetryAt: null }, { googleAutoRetryAt: { lte: clock } }],
+            },
+            data: { googleAutoRetryAt: new Date(clock.getTime() + TICK_MS) },
+          });
+          return claimed.count ? settings.dailyBudget : "skip";
+        },
+      }),
+    );
+    const ok = outcomes.filter(outcome => outcome.ok).length;
+    if (ok) lastSuccess = new Date();
+    const failure = outcomes.find(outcome => !outcome.ok);
+    if (failure) lastError = failure.quotaExhausted ? "quota_exhausted"
+      : failure.error === "property_not_verified" || failure.error === "no_google_account" || failure.error === "google_rate_limit"
+        ? failure.error : "google_inspection_failed";
+    if (automatic) {
+      await writeDailyCoverage(site, utcDayString(now));
+      console.log("[index-cron] " + site.url + ": inspected " + ok + "/" + batch.length + (lastError ? " (" + lastError + ")" : ""));
+    }
+    return { outcomes, reason: undefined };
+  } catch (error) {
+    lastError = "inspection_batch_failed";
+    throw error;
+  } finally {
+    await prisma.indexInspectionSchedule.updateMany({
+      where: { property, leaseToken },
+      data: { leaseToken: null, leaseUntil: null, ...(automatic ? { lastSuccess, lastError } : {}) },
+    });
+  }
 }
 
 /** The index-loss notification for one site (≤ 1 per UTC day via AlertEvent dedupe). */
@@ -187,12 +266,7 @@ async function tick(): Promise<void> {
     const sites = await optedInSites();
     if (!sites.length) return;
 
-    // 1. Daily coverage rows (cheap: one findUnique per site when today's row exists).
-    for (const site of sites) {
-      try { await writeDailyCoverage(site, utcDay); } catch (e) { console.warn(`[index-cron] coverage ${site.url} failed:`, e); }
-    }
-
-    // 2. Auto inspections. Round-robin: rotate the flattened site list so each tick starts
+    // Round-robin: rotate the flattened site list so each tick starts
     // with a different site — with several big sites of one owner, no site monopolises ticks.
     // Grouping by owner is preserved implicitly: the list is interleaved by rotation, and
     // sequential inspection (one site at a time) means one owner's sites can't run in parallel
@@ -202,17 +276,16 @@ async function tick(): Promise<void> {
     for (const site of ordered) {
       if (Date.now() >= deadline) break; // remaining sites get the next tick
       try {
-        await runSiteBatch(site, new Date());
+        const remaining = await remainingToday(site.siteId, site.settings.dailyBudget);
+        const slots = Math.max(1, Math.ceil(msUntilPacificMidnight(now) / TICK_MS));
+        const batch = await runInspectionBatch(site, Math.min(PER_SITE_PER_TICK, Math.max(1, Math.ceil(remaining / slots))), true);
+        if (batch.outcomes.some(outcome => outcome.ok)) await deliverLossAlert(site, utcDay);
       } catch (e) {
         if (indexingTablesMissing(e)) throw e;
         console.warn(`[index-cron] batch ${site.url} failed:`, e);
       }
     }
 
-    // 3. Loss alerts for today's transitions.
-    for (const site of sites) {
-      try { await deliverLossAlert(site, utcDay); } catch (e) { console.warn(`[index-cron] loss alert ${site.url} failed:`, e); }
-    }
   } catch (e) {
     if (indexingTablesMissing(e)) {
       // Pulled-but-not-restarted instance: db push runs at container start.
@@ -231,7 +304,7 @@ export function startIndexScheduler(): void {
   started = true;
   console.log("[index-cron] scheduler started");
   setTimeout(tick, FIRST_TICK_MS);
-  setInterval(tick, TICK_MS);
+  setInterval(tick, 30_000);
 }
 
 /**
