@@ -64,6 +64,8 @@ import { REPORTS_TOOLS } from "./toolsReports";
 import { LEADS_TOOLS } from "./toolsLeads";
 import { GOOGLE_AI_TOOLS } from "./toolsGoogleAi";
 import { rawQuery } from "@/lib/db/raw";
+import { inspectionInventory } from "@/lib/indexing/inventory";
+import { parseIndexInspect } from "@/lib/indexing/inspect";
 import { buildRelatedIntentGroups, siteBrandTerms } from "@/lib/cannibalization/relatedIntent";
 
 export type { McpTool, ToolCost };
@@ -400,9 +402,14 @@ const CORE_TOOLS: McpTool[] = [
     },
     handler: async (userId, args) => {
       const site = await resolveSite(userId, args.site);
-      const byStatus = await prisma.sitemapUrl.groupBy({
-        by: ["googleStatus"], where: { siteId: site.id }, _count: { _all: true },
-      });
+      const inventory = await inspectionInventory(
+        site.id, site.siteId, site.lastSitemapSync, parseIndexInspect(site.indexInspect),
+      );
+      const byStatus = new Map<string, number>();
+      for (const row of inventory) {
+        const status = row.googleStatus ?? "not inspected";
+        byStatus.set(status, (byStatus.get(status) ?? 0) + 1);
+      }
       const recent = await prisma.pageInspection.findMany({
         where: { siteId: site.id },
         orderBy: { lastInspect: "desc" },
@@ -410,7 +417,7 @@ const CORE_TOOLS: McpTool[] = [
       });
       return {
         site: site.url,
-        sitemapUrlCounts: byStatus.map(s => ({ status: s.googleStatus ?? "not inspected", count: s._count._all })),
+        sitemapUrlCounts: Array.from(byStatus, ([status, count]) => ({ status, count })),
         recentInspections: recent.map(r => ({ url: r.url, status: r.status, lastCrawl: r.lastCrawl, inspectedAt: r.lastInspect })),
       };
     },

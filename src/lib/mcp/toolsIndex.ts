@@ -31,7 +31,7 @@ export const INDEX_TOOLS: McpTool[] = [
         recentLosses: status.recentLosses,
         note:
           "URL Inspection reports what Google already knows; it does not request indexing. " +
-          "For submission use IndexNow or the indexer integrations.",
+          "To request Google indexing for an ordinary web page, use Request indexing in Search Console.",
       };
     },
   },
