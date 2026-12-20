@@ -36,6 +36,13 @@ async function ownerSessionPresent(ownerId: string): Promise<boolean> {
 
 
 
+const railwayLoginEmail = (process.env.OPENGSC_LOGIN_EMAIL ?? "").trim().toLowerCase();
+const railwayLoginPassword = process.env.OPENGSC_LOGIN_PASSWORD ?? "";
+const railwayLoginConfigured = railwayLoginEmail.length > 0
+  && railwayLoginPassword.length >= 12
+  && Buffer.byteLength(railwayLoginPassword, "utf8") <= 72;
+let railwayLoginHash: Promise<string> | undefined;
+
 export const authOptions: NextAuthOptions = {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   adapter: PrismaAdapter(prisma as any),
@@ -75,6 +82,15 @@ export const authOptions: NextAuthOptions = {
           where: { email },
           select: { id: true, email: true, name: true, image: true, passwordHash: true, isOwner: true },
         }).catch(() => null);
+
+        // A configured Railway password applies only to the existing owner with this email.
+        if (user?.isOwner && railwayLoginConfigured && email === railwayLoginEmail) {
+          railwayLoginHash ??= bcrypt.hash(railwayLoginPassword, 12);
+          const valid = Buffer.byteLength(password, "utf8") <= 72
+            && await bcrypt.compare(password, await railwayLoginHash).catch(() => false);
+          if (!valid) return null;
+          return { id: user.id, email: user.email, name: user.name, image: user.image };
+        }
 
         // Always spend a comparison, even with no user and no hash. Returning early on an unknown
         // address makes the response measurably faster and turns the login form into an account
