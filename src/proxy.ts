@@ -58,6 +58,8 @@ export default withAuth(
       //     answers a JSON-RPC 401 when it is missing or wrong.
       authorized: ({ token, req }) => {
         const { pathname, searchParams } = req.nextUrl;
+        // Public OAuth disclosure pages are static and contain no workspace data.
+        if (pathname === "/about.html" || pathname === "/privacy.html" || pathname === "/terms.html") return true;
         if (pathname === "/api/indexer/webhook") return true;
         if (pathname === "/api/mcp" || pathname.startsWith("/api/mcp/")) return true;
         //   • /.well-known/* — MCP clients probe /.well-known/oauth-protected-resource and
