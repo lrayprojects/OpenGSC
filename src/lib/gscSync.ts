@@ -517,15 +517,20 @@ export async function runGscSync() {
 // Scoped, free web-only refresh for on-demand installations. Shares the ordinary sync lock,
 // but never enumerates, archives, or refreshes other properties; does not start paid schedulers.
 let scopedPromise: Promise<void> | null = null;
-let scopedRetryAfter = 0;
-export function refreshScopedGscIfDue(requestedSiteId?: string): Promise<void> {
-  const siteId = process.env.OPENGSC_SCOPED_GSC_SITE_ID;
-  const property = process.env.OPENGSC_SCOPED_GSC_PROPERTY;
-  if (process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED !== "1" || !siteId || !property ||
-      (requestedSiteId && requestedSiteId !== siteId)) return Promise.resolve();
-  if (scopedPromise) return scopedPromise;
-  if (isSyncing || Date.now() < scopedRetryAfter) return Promise.resolve();
+let scopedSiteId: string | null = null;
+const scopedRetryAfter = new Map<string, number>();
+export async function refreshScopedGscIfDue(requestedSiteId?: string): Promise<void> {
+  const { scopedGscTargets } = await import("./scopedGscSyncCore");
+  for (const target of scopedGscTargets(process.env)) {
+    if (!requestedSiteId || target.siteId === requestedSiteId) await refreshScopedTarget(target);
+  }
+}
+
+function refreshScopedTarget({ siteId, property }: import("./scopedGscSyncCore").ScopedGscTarget): Promise<void> {
+  if (scopedPromise && scopedSiteId === siteId) return scopedPromise;
+  if (isSyncing || Date.now() < (scopedRetryAfter.get(siteId) ?? 0)) return Promise.resolve();
   isSyncing = true;
+  scopedSiteId = siteId;
   syncStartedAt = new Date();
   scopedPromise = (async () => {
     const { fetchSnapshot, dateKey, localDay, due } = await import("./scopedGscSyncCore");
@@ -576,17 +581,17 @@ export function refreshScopedGscIfDue(requestedSiteId?: string): Promise<void> {
     },{timeout:60000});
     console.log(`[scoped-gsc] SUCCESS ${property} through ${s.end}; property=${s.property.length} page=${s.pages.length} query=${s.queries.length}`);
   })().catch(err=>{
-    scopedRetryAfter = Date.now() + 30*60_000;
+    scopedRetryAfter.set(siteId, Date.now() + 30*60_000);
     console.warn("[scoped-gsc] refresh failed:", err instanceof Error ? err.message : "unknown error");
   }).finally(()=>{
-    isSyncing=false; syncStartedAt=null; scopedPromise=null;
+    isSyncing=false; syncStartedAt=null; scopedPromise=null; scopedSiteId=null;
   });
   return scopedPromise;
 }
 
 let scopedStarted = false;
 export function startScopedGscScheduler() {
-  if (scopedStarted || !process.env.OPENGSC_SCOPED_GSC_SITE_ID || !process.env.OPENGSC_SCOPED_GSC_PROPERTY) return;
+  if (scopedStarted || (!process.env.OPENGSC_SCOPED_GSC_SITE_ID && !process.env.OPENGSC_SCOPED_GSC_ADDITIONAL_TARGETS)) return;
   scopedStarted=true;
   // Catch up on boot/wake, then check every 30 minutes while the app is awake.
   // The existing external daily monitoring task wakes the sleeping service.
