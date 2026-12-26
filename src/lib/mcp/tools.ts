@@ -111,6 +111,12 @@ const CORE_TOOLS: McpTool[] = [
     },
     handler: async (userId, args) => {
       const site = await resolveSite(userId, args.site);
+      // On a due day, wait for the opted-in site's free refresh rather than returning stale
+      // data to the daily monitoring task that just woke the service.
+      if (process.env.OPENGSC_SCOPED_GSC_SITE_ID === site.id) {
+        const { refreshScopedGscIfDue } = await import("@/lib/gscSync");
+        await refreshScopedGscIfDue(site.id);
+      }
       const days = Math.min(480, Math.max(1, parseInt(String(args.days ?? 28), 10) || 28));
       const dim = args.dimension === "page" ? "url" : "query";
       const take = lim(args.limit, 50, 500);

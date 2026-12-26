@@ -513,3 +513,84 @@ export async function runGscSync() {
     await recordSyncCompleted(syncedUserIds, result.completedAt).catch(() => {});
   }
 }
+
+// Scoped, free web-only refresh for on-demand installations. Shares the ordinary sync lock,
+// but never enumerates, archives, or refreshes other properties; does not start paid schedulers.
+let scopedPromise: Promise<void> | null = null;
+let scopedRetryAfter = 0;
+export function refreshScopedGscIfDue(requestedSiteId?: string): Promise<void> {
+  const siteId = process.env.OPENGSC_SCOPED_GSC_SITE_ID;
+  const property = process.env.OPENGSC_SCOPED_GSC_PROPERTY;
+  if (process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED !== "1" || !siteId || !property ||
+      (requestedSiteId && requestedSiteId !== siteId)) return Promise.resolve();
+  if (scopedPromise) return scopedPromise;
+  if (isSyncing || Date.now() < scopedRetryAfter) return Promise.resolve();
+  isSyncing = true;
+  syncStartedAt = new Date();
+  scopedPromise = (async () => {
+    const { fetchSnapshot, dateKey, localDay, due } = await import("./scopedGscSyncCore");
+    const { getUserGoogleAccounts, makeOAuth2 } = await import("./gscQuery");
+    const now = new Date();
+    const key = "scoped-gsc-web-sync:" + siteId;
+    const marker = await prisma.instanceSetting.findUnique({where:{key}});
+    if (!due(marker?.value ?? null, now)) return;
+    const site = await prisma.site.findUnique({where:{id:siteId}});
+    if (!site || site.archivedAt || site.siteId !== property) throw new Error("Scoped GSC property mismatch or archived");
+    const latest = await prisma.dailyMetric.findFirst({
+      where:{siteId,searchType:"web",url:"",query:""},orderBy:{date:"desc"},select:{date:true},
+    });
+    const accounts = await getUserGoogleAccounts(site.userId);
+    if (!accounts.length) throw new Error("Scoped GSC account unavailable");
+    let snapshot: Awaited<ReturnType<typeof fetchSnapshot>> | undefined;
+    for (const account of accounts) {
+      try {
+        const wm = google.webmasters({version:"v3",auth:makeOAuth2(account)});
+        snapshot = await fetchSnapshot(async (dimensions,startDate,endDate) => {
+          const r = await wm.searchanalytics.query({
+            siteUrl: property,
+            requestBody:{startDate,endDate,dimensions,searchType:"web",dataState:"final",rowLimit:25000}
+          }, {timeout:25000});
+          const rows = r.data.rows ?? [];
+          // Never replace a cache with a truncated result. Larger properties need paging.
+          if (rows.length >= 25000) throw new Error("Scoped GSC row cap reached");
+          return rows;
+        }, now, latest ? dateKey(latest.date) : undefined);
+        break;
+      } catch { /* try another linked Google account, never a paid provider */ }
+    }
+    if (!snapshot) throw new Error("Scoped Google snapshot unavailable; no cache change");
+    const s = snapshot;
+    const upper = new Date(s.end + "T23:59:59.999Z");
+    const base = {siteId,searchType:"web"};
+    const write = (rows: typeof s.property) => rows.map(r=>({...r,siteId}));
+    // One transaction for all grains and the durable daily marker. Failed reads/writes cannot
+    // stamp success or leave an empty cache. Only scoped web rows are ever deleted.
+    await prisma.$transaction(async tx => {
+      await tx.dailyMetric.deleteMany({where:{...base,url:"",query:"",date:{gte:new Date(s.propertyStart),lte:upper}}});
+      await tx.dailyMetric.deleteMany({where:{...base,url:{not:""},query:"",date:{gte:new Date(s.detailStart),lte:upper}}});
+      await tx.dailyMetric.deleteMany({where:{...base,url:{not:""},query:{not:""}}});
+      for (const rows of [s.property,s.pages,s.queries]) {
+        for (let i=0;i<rows.length;i+=500) await tx.dailyMetric.createMany({data:write(rows.slice(i,i+500))});
+      }
+      await tx.instanceSetting.upsert({where:{key},create:{key,value:localDay(now)},update:{value:localDay(now)}});
+    },{timeout:60000});
+    console.log(`[scoped-gsc] SUCCESS ${property} through ${s.end}; property=${s.property.length} page=${s.pages.length} query=${s.queries.length}`);
+  })().catch(err=>{
+    scopedRetryAfter = Date.now() + 30*60_000;
+    console.warn("[scoped-gsc] refresh failed:", err instanceof Error ? err.message : "unknown error");
+  }).finally(()=>{
+    isSyncing=false; syncStartedAt=null; scopedPromise=null;
+  });
+  return scopedPromise;
+}
+
+let scopedStarted = false;
+export function startScopedGscScheduler() {
+  if (scopedStarted || !process.env.OPENGSC_SCOPED_GSC_SITE_ID || !process.env.OPENGSC_SCOPED_GSC_PROPERTY) return;
+  scopedStarted=true;
+  // Catch up on boot/wake, then check every 30 minutes while the app is awake.
+  // The existing external daily monitoring task wakes the sleeping service.
+  console.log("[scoped-gsc] free scoped scheduler started");
+  setTimeout(()=>void refreshScopedGscIfDue(), 1000).unref();
+  setInterval(()=>void refreshScopedGscIfDue(), 30*60_000).unref();
+}
