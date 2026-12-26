@@ -3,6 +3,32 @@ export type GscRow = { keys?: string[] | null; clicks?: number | null; impressio
 export type Grain = "property" | "page" | "query";
 export type Metric = { date: Date; url: string; query: string; searchType: "web"; clicks: number; impressions: number; ctr: number; position: number };
 export type Query = (dims: string[], from: string, to: string) => Promise<GscRow[]>;
+export type ScopedGscTarget = { siteId: string; property: string };
+
+export function scopedGscTargets(env: NodeJS.ProcessEnv): ScopedGscTarget[] {
+  if (env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED !== "1") return [];
+  const targets = new Map<string, string>();
+  const siteId = env.OPENGSC_SCOPED_GSC_SITE_ID;
+  const property = env.OPENGSC_SCOPED_GSC_PROPERTY;
+  if (siteId && property) targets.set(siteId, property);
+  const extra = env.OPENGSC_SCOPED_GSC_ADDITIONAL_TARGETS;
+  if (extra) {
+    try {
+      const entries: unknown = JSON.parse(extra);
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
+        throw new Error("Expected a JSON object");
+      }
+      for (const [id, value] of Object.entries(entries)) {
+        if (id.trim() && typeof value === "string" && value.trim() && !targets.has(id)) {
+          targets.set(id, value);
+        }
+      }
+    } catch {
+      console.warn("[scoped-gsc] invalid additional targets; keeping the existing target");
+    }
+  }
+  return Array.from(targets, ([siteId, property]) => ({ siteId, property }));
+}
 export const dateKey = (d: Date) => d.toISOString().slice(0, 10);
 export const shift = (d: string, n: number) => dateKey(new Date(Date.parse(d + "T00:00:00Z") + n * 86400000));
 export const localDay = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jerusalem", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);

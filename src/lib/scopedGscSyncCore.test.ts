@@ -1,8 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { due, fetchSnapshot, metricRows } from "./scopedGscSyncCore";
+import { due, fetchSnapshot, metricRows, scopedGscTargets } from "./scopedGscSyncCore";
 const now = new Date("2026-12-26T13:00:00Z");
 const row = (...keys:string[]) => ({keys,clicks:2,impressions:10,ctr:.2,position:4});
+test("additional properties retain the legacy target and require on-demand mode", () => {
+  const env = {
+    OPENGSC_BACKGROUND_SCHEDULERS_DISABLED: "1",
+    OPENGSC_SCOPED_GSC_SITE_ID: "existing",
+    OPENGSC_SCOPED_GSC_PROPERTY: "sc-domain:existing.example",
+    OPENGSC_SCOPED_GSC_ADDITIONAL_TARGETS: '{"brnd":"sc-domain:brndgrow.com","existing":"sc-domain:other.example","bad":4}',
+  };
+  assert.deepEqual(scopedGscTargets(env), [
+    { siteId: "existing", property: "sc-domain:existing.example" },
+    { siteId: "brnd", property: "sc-domain:brndgrow.com" },
+  ]);
+  assert.deepEqual(scopedGscTargets({ ...env, OPENGSC_BACKGROUND_SCHEDULERS_DISABLED: "0" }), []);
+});
 test("daily marker uses Israel calendar and permits catchup",()=>{
   assert.equal(due(null,now),true);
   assert.equal(due("2026-12-26",now),false);
