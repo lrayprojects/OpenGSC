@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { propertyGrain, pageGrain, querySnapshotGrain, metricWindow, summarize, groupMetrics, coveredDays } from "./performanceGrains.ts";
+import { propertyGrain, pageGrain, querySnapshotGrain, metricWindow, summarize, groupMetrics, coveredDays } from "./performanceGrains";
 const date = new Date("2026-12-18T23:59:59.999Z");
 const row = (url: string, query: string, clicks: number, impressions: number, position: number) => ({url,query,clicks,impressions,position,date});
 test("mixed grains are disjoint and true property totals are not inflated", () => {
@@ -24,3 +24,4 @@ test("date windows end on the last real synced day, not the server clock", () =>
   assert.equal(w.from,"2026-12-12");assert.equal(w.to,"2026-12-18");
   assert.equal(w.endExclusive.toISOString(),"2026-12-19T00:00:00.000Z");
 });
+
