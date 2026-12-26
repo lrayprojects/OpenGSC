@@ -13,6 +13,8 @@ export async function register() {
     // Manual routes and MCP tools remain available; remove the flag to restore schedules.
     if (process.env.OPENGSC_BACKGROUND_SCHEDULERS_DISABLED === "1") {
       console.log("[opengsc] background schedulers disabled; on-demand mode");
+      const { startScopedGscScheduler } = await import("@/lib/gscSync");
+      startScopedGscScheduler();
       return;
     }
     const { startClarityScheduler } = await import('@/lib/clarityScheduler');
