@@ -67,6 +67,7 @@ import { rawQuery } from "@/lib/db/raw";
 import { inspectionInventory } from "@/lib/indexing/inventory";
 import { parseIndexInspect } from "@/lib/indexing/inspect";
 import { buildRelatedIntentGroups, siteBrandTerms } from "@/lib/cannibalization/relatedIntent";
+import { propertyGrain, pageGrain, querySnapshotGrain, metricWindow, summarize, groupMetrics, coveredDays, dateKey, day } from "./performanceGrains";
 
 export type { McpTool, ToolCost };
 
@@ -96,7 +97,7 @@ const CORE_TOOLS: McpTool[] = [
     name: "get_search_performance",
     cost: "local",
     description:
-      "Google Search Console performance for one site from the local metrics store: totals (clicks, impressions, CTR, avg position) plus the top rows grouped by query or page over a date window. Use dimension=query for keyword analysis, dimension=page to find top/weak pages. Pass `page` to see which queries drive traffic to ONE specific page.",
+      "Synced web property totals and page daily metrics, anchored to the last synced property day. Query rows are a separate 91-day query/page snapshot with explicit dates, not a daily query history. Use the live Google API for exact query windows.",
     inputSchema: {
       type: "object",
       properties: {
@@ -110,39 +111,42 @@ const CORE_TOOLS: McpTool[] = [
     },
     handler: async (userId, args) => {
       const site = await resolveSite(userId, args.site);
-      const since = sinceDate(args.days, 28);
+      const days = Math.min(480, Math.max(1, parseInt(String(args.days ?? 28), 10) || 28));
       const dim = args.dimension === "page" ? "url" : "query";
       const take = lim(args.limit, 50, 500);
       const pageFilter = String(args.page ?? "").trim();
-      const where: any = { siteId: site.id, date: { gte: since } };
-      if (pageFilter) where.url = { contains: pageFilter };
-
-      const totals = await prisma.dailyMetric.aggregate({
-        where,
-        _sum: { clicks: true, impressions: true },
-        _avg: { position: true },
+      const latest = await prisma.dailyMetric.findFirst({
+        where: { siteId: site.id, ...propertyGrain }, orderBy: { date: "desc" }, select: { date: true },
       });
-      const rows = await prisma.dailyMetric.groupBy({
-        by: [dim] as any,
-        where: { ...where, [dim]: { not: "" } } as any,
-        _sum: { clicks: true, impressions: true },
-        _avg: { ctr: true, position: true },
-        orderBy: { _sum: { clicks: "desc" } },
-        take,
-      });
-      const clicks = totals._sum.clicks ?? 0;
-      const impressions = totals._sum.impressions ?? 0;
+      if (!latest) return { site: site.url, totals: null, rows: [], note: "No synced web property totals. Query Google live or sync." };
+      const w = metricWindow(latest.date, days);
+      const date = { gte: w.start, lt: w.endExclusive };
+      const urlFilter = pageFilter ? { contains: pageFilter } : { not: "" };
+      const propertyRows = await prisma.dailyMetric.findMany({ where: { siteId: site.id, ...propertyGrain, date } });
+      const pageRows = dim === "url" || pageFilter
+        ? await prisma.dailyMetric.findMany({ where: { siteId: site.id, ...pageGrain, url: urlFilter, date } }) : [];
+      const snapshot = dim === "query" ? await prisma.dailyMetric.findFirst({
+        where: { siteId: site.id, ...querySnapshotGrain }, orderBy: { date: "desc" }, select: { date: true },
+      }) : null;
+      // GSC query+page rows are 91-day aggregates, not daily data. Label them explicitly.
+      const queryRows = snapshot ? await prisma.dailyMetric.findMany({
+        where: { siteId: site.id, ...querySnapshotGrain, url: urlFilter, date: snapshot.date },
+      }) : [];
+      const snapshotWindow = snapshot ? metricWindow(snapshot.date, 91) : null;
+      const totals = summarize(pageFilter ? pageRows : propertyRows);
+      const rows = groupMetrics(dim === "url" ? pageRows : queryRows, dim)
+        .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions).slice(0, take)
+        .map(({ key, ...metrics }) => ({ [dim === "url" ? "page" : "query"]: key, ...metrics }));
       return {
-        site: site.url,
-        days: Math.round((Date.now() - since.getTime()) / 86_400_000),
-        totals: { clicks, impressions, ctrPercent: impressions ? pct(clicks / impressions) : 0, avgPosition: r1(totals._avg.position ?? 0) },
-        rows: (rows as any[]).map(r => ({
-          [dim === "url" ? "page" : "query"]: r[dim],
-          clicks: r._sum.clicks ?? 0,
-          impressions: r._sum.impressions ?? 0,
-          ctrPercent: pct(r._avg.ctr ?? 0),
-          avgPosition: r1(r._avg.position ?? 0),
-        })),
+        site: site.url, days, totals, rows,
+        totalsScope: pageFilter ? "page_daily_web" : "property_daily_web",
+        totalsWindow: { from: w.from, to: w.to, propertyDaysWithRows: coveredDays(propertyRows) },
+        rowsWindow: dim === "url" ? { from: w.from, to: w.to, grain: "page_daily_web", cacheMaxDays: 91 }
+          : snapshotWindow ? { from: snapshotWindow.from, to: snapshotWindow.to, grain: "query_page_snapshot_web", matchesRequestedWindow: snapshotWindow.from === w.from && snapshotWindow.to === w.to } : null,
+        latestSyncedDate: w.to,
+        daysSinceLastSyncedDate: Math.max(0, Math.floor((Date.now() - latest.date.getTime()) / day)),
+        note: dim === "query" ? "Query rows are the cached 91-day query/page snapshot, not property-level query totals. For exact dated query rankings use query_gsc_live."
+          : "Page rows are daily page-level metrics, not additive to property totals; cache covers at most 91 days.",
       };
     },
   },
@@ -473,7 +477,7 @@ const CORE_TOOLS: McpTool[] = [
     name: "compare_periods",
     cost: "local",
     description:
-      "Period-over-period comparison from the local metrics store: current window vs the equally-sized previous window, grouped by query or page. Returns overall deltas plus the biggest winners, losers, new entries, and lost entries — answers \"which queries improved/declined vs last month?\" without any external API call.",
+      "Period comparison from synced web property totals, anchored to latest synced date. Page breakdown uses daily page rows within the 91-day cache. Historical query breakdown is unavailable because cached query+page data is a single 91-day snapshot; use live GSC for exact periods.",
     inputSchema: {
       type: "object",
       properties: {
@@ -489,24 +493,40 @@ const CORE_TOOLS: McpTool[] = [
       const days = Math.min(240, Math.max(1, parseInt(String(args.days ?? 28), 10) || 28));
       const dim = args.dimension === "page" ? "url" : "query";
       const take = lim(args.limit, 15, 50);
-      const now = new Date();
-      const curStart = new Date(now); curStart.setDate(curStart.getDate() - days);
-      const prevStart = new Date(now); prevStart.setDate(prevStart.getDate() - days * 2);
-
-      const agg = (gte: Date, lt: Date) => prisma.dailyMetric.groupBy({
-        by: [dim] as any,
-        where: { siteId: site.id, date: { gte, lt }, [dim]: { not: "" } } as any,
-        _sum: { clicks: true, impressions: true },
-        _avg: { position: true },
+      const latest = await prisma.dailyMetric.findFirst({
+        where: { siteId: site.id, ...propertyGrain }, orderBy: { date: "desc" }, select: { date: true },
       });
-      const [cur, prev] = await Promise.all([agg(curStart, now), agg(prevStart, curStart)]);
-
-      type Row = { key: string; clicks: number; impressions: number; position: number };
-      const toMap = (rows: any[]): Map<string, Row> => new Map(rows.map(r => [r[dim], {
-        key: r[dim], clicks: r._sum.clicks ?? 0, impressions: r._sum.impressions ?? 0, position: r1(r._avg.position ?? 0),
-      }]));
-      const curMap = toMap(cur as any[]), prevMap = toMap(prev as any[]);
-
+      if (!latest) return { site: site.url, totals: null, note: "No synced property data." };
+      const current = metricWindow(latest.date, days);
+      const previous = metricWindow(new Date(current.start.getTime() - day), days);
+      const curStart = current.start, prevStart = previous.start, now = current.endExclusive;
+      const [currentProperty, previousProperty] = await Promise.all([
+        prisma.dailyMetric.findMany({ where: { siteId: site.id, ...propertyGrain, date: { gte: curStart, lt: now } } }),
+        prisma.dailyMetric.findMany({ where: { siteId: site.id, ...propertyGrain, date: { gte: prevStart, lt: curStart } } }),
+      ]);
+      const ct = summarize(currentProperty), pt = summarize(previousProperty);
+      const common = {
+        site: site.url,
+        window: { days, currentFrom: current.from, currentTo: current.to, previousFrom: previous.from, previousTo: previous.to },
+        latestSyncedDate: dateKey(latest.date),
+        coverage: { currentPropertyDays: coveredDays(currentProperty), previousPropertyDays: coveredDays(previousProperty) },
+        totalsScope: "property_daily_web",
+        totals: { clicks: { current: ct.clicks, previous: pt.clicks }, impressions: { current: ct.impressions, previous: pt.impressions } },
+      };
+      if (dim === "query" || days * 2 > 91) return {
+        ...common, breakdownAvailable: false, winners: [], losers: [], new: [], lost: [],
+        note: dim === "query" ? "Historical query periods are not cached; a 91-day snapshot cannot be compared to a prior snapshot. Use live GSC queries for both date windows."
+          : "Requested page periods exceed the 91-day page cache. Use live GSC for both date windows.",
+      };
+      if (!currentProperty.length || !previousProperty.length) return { ...common, breakdownAvailable: false, note: "Missing property coverage for at least one period." };
+      const [cur, prev] = await Promise.all([
+        prisma.dailyMetric.findMany({ where: { siteId: site.id, ...pageGrain, date: { gte: curStart, lt: now } } }),
+        prisma.dailyMetric.findMany({ where: { siteId: site.id, ...pageGrain, date: { gte: prevStart, lt: curStart } } }),
+      ]);
+      if (!cur.length || !prev.length) return { ...common, breakdownAvailable: false, note: "Missing page-level coverage for at least one period." };
+      type Row = { key: string; clicks: number; impressions: number; position: number | null };
+      const toMap = (rows: typeof cur): Map<string, Row> => new Map(groupMetrics(rows, "url").map(({ key, clicks, impressions, avgPosition }) => [key, { key, clicks, impressions, position: avgPosition }]));
+      const curMap = toMap(cur), prevMap = toMap(prev);
       const joined: { key: string; clicksDelta: number; cur?: Row; prev?: Row }[] = [];
       for (const [key, c] of curMap) joined.push({ key, cur: c, prev: prevMap.get(key), clicksDelta: c.clicks - (prevMap.get(key)?.clicks ?? 0) });
       for (const [key, p] of prevMap) if (!curMap.has(key)) joined.push({ key, prev: p, clicksDelta: -p.clicks });
@@ -518,14 +538,11 @@ const CORE_TOOLS: McpTool[] = [
         avgPosition: { current: j.cur?.position ?? null, previous: j.prev?.position ?? null },
       });
 
-      const sum = (m: Map<string, Row>, f: keyof Row) => [...m.values()].reduce((s, r) => s + (r[f] as number), 0);
       return {
-        site: site.url,
-        window: { days, currentFrom: curStart.toISOString().slice(0, 10), previousFrom: prevStart.toISOString().slice(0, 10) },
-        totals: {
-          clicks: { current: sum(curMap, "clicks"), previous: sum(prevMap, "clicks") },
-          impressions: { current: sum(curMap, "impressions"), previous: sum(prevMap, "impressions") },
-        },
+        ...common,
+        breakdownAvailable: true,
+        breakdownScope: "page_daily_web",
+        pageCoverage: { currentDaysWithRows: coveredDays(cur), previousDaysWithRows: coveredDays(prev) },
         winners: joined.filter(j => j.cur && j.prev && j.clicksDelta > 0).sort((a, b) => b.clicksDelta - a.clicksDelta).slice(0, take).map(fmt),
         losers: joined.filter(j => j.cur && j.prev && j.clicksDelta < 0).sort((a, b) => a.clicksDelta - b.clicksDelta).slice(0, take).map(fmt),
         new: joined.filter(j => j.cur && !j.prev).sort((a, b) => b.clicksDelta - a.clicksDelta).slice(0, take).map(fmt),
